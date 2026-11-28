@@ -1,0 +1,49 @@
+# HoLa VAE trained from scratch on the ABC v8 lists with the released ABC recipe: the ABC base model.
+# Recipe = hyper_parameters stored in the released AE_ABC_1100k.ckpt (recorded in
+# /mnt/d/hola_research/abc_split_recovery_20261126/README.md): AutoEncoder_light structure, 8 GPUs x 32 objects
+# = 256 per update, Adam 1e-4 constant (the trainer has no schedule), FP32, is_aug 1, gaussian_weights 1e-6,
+# 1,179,060 updates. Only the data changes: abc_v8 train/val/test (7-100 faces, geometric de-duplication).
+# Snapshots every 100k steps are kept; the last one is the base model, the others only draw the curve.
+# Validation decodes the posterior mean and runs every 25 epochs (~14k updates); the frozen evaluation
+# protocol (recover_v4, 180 s, mode-0 validity) runs offline on the snapshots, not inside training.
+defaults:
+  - train_vae
+  - override model: vae_light
+  - _self_
+
+trainer:
+  exp_name: hola_abc_v8_scratch
+  devices: 8
+  batch_size: 32
+  accumulate_grad_batches: 1
+  learning_rate: 1.0e-4
+  optimizer: adam
+  weight_decay: 0.0
+  precision: 32
+  max_steps: 1180000
+  num_workers: 2
+  num_threads: 2
+  log_every_n_steps: 50
+  sync_train_step_loss: false
+  cudnn_benchmark: false
+  float32_matmul_precision: highest
+  cudnn_allow_tf32: false
+  checkpoint_enable_version_counter: false
+  checkpoint_every_n_train_steps: 100000
+  checkpoint_step_keep_last: -1
+  vae_validation_inference: true
+  validation_batch_size: 1
+  check_val_every_n_epoch: 25
+  seed: 42
+
+dataset:
+  raw_data_root: /mnt/d/data/abc_v7
+  train_dataset: /mnt/d/python/src/preprocess/splits/abc_v8_training_7_100.txt
+  val_dataset: /mnt/d/python/src/preprocess/splits/abc_v8_validation_7_100.txt
+  test_dataset: /mnt/d/python/src/preprocess/splits/abc_v8_testing_7_100.txt
+  is_aug: 1
+
+model:
+  name: AutoEncoder_light
+  checkpoint: null
+  freeze_encoder: false
