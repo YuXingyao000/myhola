@@ -4,8 +4,10 @@
 # = 256 per update, Adam 1e-4 constant (the trainer has no schedule), FP32, is_aug 1, gaussian_weights 1e-6,
 # 1,179,060 updates. Only the data changes: abc_v8 train/val/test (7-100 faces, geometric de-duplication).
 # Snapshots every 100k steps are kept; the last one is the base model, the others only draw the curve.
-# Validation decodes the posterior mean and runs every 25 epochs (~14k updates); the frozen evaluation
-# protocol (recover_v4, 180 s, mode-0 validity) runs offline on the snapshots, not inside training.
+# Validation is the plain loss every 10 epochs, as in the released run (its ModelCheckpoint kept the three
+# lowest Validation/Loss epochs 909/1099/1289 and the released file is epoch 1289 = step 1,179,060; the run had no
+# step budget, max_epochs was 10,000,000). The frozen evaluation protocol (recover_v4, 180 s, mode-0 validity)
+# runs offline on the 100k-step snapshots, not inside training.
 defaults:
   - train_vae
   - override model: vae_light
@@ -31,9 +33,8 @@ trainer:
   checkpoint_enable_version_counter: false
   checkpoint_every_n_train_steps: 100000
   checkpoint_step_keep_last: -1
-  vae_validation_inference: true
-  validation_batch_size: 1
-  check_val_every_n_epoch: 25
+  vae_validation_inference: false
+  check_val_every_n_epoch: 10
   seed: 42
 
 dataset:
