@@ -19,6 +19,8 @@ FLUX 编辑图属于**合成真实感图像**，不能直接称为实拍数据�
 
 讨论与笔记默认使用中文，代码标识符使用英文。区分源码事实、运行结果、文献结论、用户观察和研究假设。直接完成已授权的检查与整理，保留用户的未提交工作。
 
+**2026-11-28 起的分工（用户决定）。** Claude 只分析结果、讨论方案，只写 Markdown，只运行已有脚本和命令，不写代码、配置或 LaTeX；要实现的东西写成方案放在 `blackboard/mission/NNNN_主题.md`（目标、事实依据与复核命令、要改的文件与内容、执行步骤、验收标准、禁止事项），用户审阅后交 Codex 执行；Codex 只做方案里写的事，发现方案与事实不符时停下报告。`blackboard/note.md` 只放重要结论。起因：2026-11-28 一次从头训练的配置只核对了 checkpoint 的 hyper_parameters、没有读归档的训练代码，优化器、梯度裁剪、矩阵乘精度与发布配方不一致却被报告为一致；对齐配方必须读训练代码本身。
+
 报告与界面的字体偏好：代码首选 Commit Mono（字体家族名 CommitMono），Geist Mono 为备选；标题／设计 UI 用 Jost，正文／内容用 Archivo，中文用思源黑体。用户当前 Windows Cursor 代码已选 Commit Mono，Codex 界面／正文用 Archivo、代码用 Commit Mono。远程客户端字体由 Windows 本地配置决定，服务器字体用于生成产物；命令行配色和布局等待用户另行指定，P10k 保持 ASCII 模式。
 
 ## 仓库、外部目录与工作流（2026-10-30 整理后）
@@ -31,16 +33,20 @@ FLUX 编辑图属于**合成真实感图像**，不能直接称为实拍数据�
 | `/mnt/d/hola_research/` | 研究记录（独立 git 仓库）：每个主题一个目录，`PLAN.md`、`README.md`／`NOTE.md`、`ARCHITECTURE.md`、一次性分析脚本；原 `checkpoints/` 记录与 `experiments/` 历史都在这里 | 新计划、审计、结果都写这里，不写进代码仓库 |
 | `/mnt/d/hola_runs/` | 训练与评估运行目录（权重、日志、缓存），原 `checkpoints/<exp>/...` 同路径迁入 | `trainer.output_dir` 默认 `${IMG2BREP_RUNS_ROOT:-/mnt/d/hola_runs}` |
 | `/mnt/d/hola_archive/20261030/` | 整理时迁出的旧产物：`outputs_brepnet_diffusion/`、`claude_try/`、旧 datagen 输出、Depth Anything 等 | 只读 |
+| `/mnt/d/hola_archive/python_curve_eval_checkpoints_20261128/` | 2026-11-28 删除 `python_curve_eval` worktree 前整目录迁出的 `checkpoints/`（130 GB，2026-10 的 VAE 评估记录） | 只读 |
+| `/mnt/d/python/blackboard/` | Claude 的黑板（2026-11-28 起）：`note.md` 只放重要结论，`mission/` 放待用户审阅、交 Codex 执行的实施方案（见上文分工） | Claude 写 Markdown；尚未加入根目录白名单（方案 0002） |
+| `/mnt/d/python/paper/` | SIGGRAPH 2027 论文源码与模板（`template/acmart_ctan/` 是 CTAN 发行包，不进 git），与 Overleaf 保持同一份内容；要求与编译方法见 `paper/README.md` | 尚未加入根目录白名单（方案 0002） |
 | `/mnt/d/data/` | 数据集与派生缓存 | 代码通过 Hydra override 或环境变量传路径 |
 
 整理前的完整状态在各分支 tag `archive/pre-cleanup-20261030/*`，整理计划与过程见 `/mnt/d/hola_research/repo_cleanup_20261030/`。
 
-**分支与提交。** `main` 是唯一分支，直接在 `main` 上提交；2026-11-26 起不再开短期分支、PR 或 worktree（用户决定：这是实验仓库，流程开销不值；并行工作按目录分开，data、VAE、diffusion 各归各）。提交说明代替 PR 描述，写清为什么、改了什么、如何验证、删了什么、新增开关及其删除条件；纯文件移动与逻辑修改分成不同提交。5090（142）同步只跟 `main`：本机 post-commit 钩子把 `main` 推到 142 的 `/mnt/d/python`，接收端要求 142 的检出已在 `main` 且没有本地修改或未跟踪文件，否则拒收并在 `.git/hola-sync/status.json` 记 `blocked`；142 没有 GitHub 密钥，不能从 GitHub 拉。训练从提交后的 `main` 启动，run 的 metadata 记录提交 sha。
+**分支与提交。** `main` 是唯一分支，直接在 `main` 上提交；2026-11-26 起不再开短期分支、PR 或 worktree（用户决定：这是实验仓库，流程开销不值；并行工作按目录分开，data、VAE、diffusion 各归各）。2026-11-28 清理 worktree：`python_curve_eval`（分支 `codex/vae-uv-boundary`，被 2026-11-26 回到发布版 HoLa 的决定取代）和 `python_continuous_postprocess`（分支 `codex/continuous-spline-postprocess`，2026-11-02 的连续样条实验，3495 件 91.24% → 90.13%，未采纳，2026-11-05 回退；暂存的顶点约束半成品已提成 WIP 提交 f2ed61a3）已删除，分支保留并打 tag `archive/pre-sprint-20261128/*`；codex 的游离 worktree 已删。仍保留的 `python_datagen_step1`（`claude/datagen-step1-recipe`）和 `python_room_generation`（`codex/room-generation`）是用户自己的数据生成工作，有进程在其中运行，是否合并由用户决定；`claude/datagen-step1-recipe` 上的 cube24 旋转矩阵修正（3ec9fee9）`main` 还没有。当前采纳并用于全部 DeepCAD／ABC 评估的后处理是 `main` 里的 `recover_v4`（04b6231b）。提交说明代替 PR 描述，写清为什么、改了什么、如何验证、删了什么、新增开关及其删除条件；纯文件移动与逻辑修改分成不同提交。5090（142）同步只跟 `main`：本机 post-commit 钩子把 `main` 推到 142 的 `/mnt/d/python`，接收端要求 142 的检出已在 `main` 且没有本地修改或未跟踪文件，否则拒收并在 `.git/hola-sync/status.json` 记 `blocked`；142 没有 GitHub 密钥，不能从 GitHub 拉。训练从提交后的 `main` 启动，run 的 metadata 记录提交 sha。
 
 **5090 同步。** 主工作区 `/mnt/d/python` 有提交后后台同步，Git 增量推送且只允许目标当前同名分支快进；详情见 `/mnt/d/hola_research/server_migration/deployment_20261016/code_sync/README.md`。提交完成不等于同步成功，报告前核对 `.git/hola-sync/status.json` 与 HEAD。目标有修改、分叉或分支不一致时保留并处理原因，不 force push/reset，不整目录覆盖 `.git`。数据、权重走独立迁移。
 
 ## 从哪里恢复上下文
 
+- 先读 `blackboard/note.md`（重要结论与指向，2026-11-28 起）和 `/mnt/d/hola_research/sprint_siggraph2027_20261128/PLAN.md`（SIGGRAPH 2027 冲刺计划：表单 2027-01-21、PDF 2027-01-28，均 22:00 UTC）。
 - 研究记录：`/mnt/d/hola_research/<主题>/`。恢复状态不能只读笔记：核对 `/mnt/d/hola_runs/` 下 run 的 `metadata/`、实际输出及评估报告，区分“已实现、已训练、已评估”。
 - 外部论文数字放进对比表前，先读 `/mnt/d/hola_research/baselines/README.md` 核对口径。
 - 第二台 RTX 5090 服务器的环境与迁移状态：`/mnt/d/hola_research/server_migration/deployment_20261016/README.md`。目标使用 PyTorch 2.8/cu128、PythonOCC 7.8.1 API 系列；服务器上的 `checkpoints/` 尚未迁到 `hola_runs`。
@@ -191,6 +197,8 @@ VAE 与 diffusion 内部结构的进一步整理另行讨论；目录内说明�
 2026-10-16 用户进一步明确后处理研究的数据分工：**规则设计、失败原因分析与方案调整使用 validation；test用于方案冻结后的数据评估，不依据test个例调规则、容差或挑版本。** 当前DeepCAD仍是开发与探索基准，允许按这一分工继续研究。固定比较清单、checkpoint、输入信息、修复预算与验收口径，完整报告救回、退步和几何保真。历史DeepCAD test曾参与开发，需如实记录，不能追溯声称完全未见。用于实际推理的修复与候选选择不能读取 GT。
 
 **后续 ABC 的最终评估子集采用更严格的隔离。** 在查看其结果或失败样本前冻结方案、代码／配置、checkpoint 和评估协议，不根据该子集调规则、阈值或挑版本。具体子集与数据使用方式在开展 ABC 工作时明确，并核对其与开发数据的 CAD／几何重叠；不因数据集名称不同就认定完全独立。保留原始 split 和历史结果，不通过改名或删样本制造独立性。
+
+2026-11-27 起 ABC 用 v8 清单（`src/preprocess/splits/abc_v8_{training,validation,testing}_7_100.txt`，147,997 / 7,713 / 7,636 件，7 到 100 面，全体几何去重；老 `deduplicated_abc_*_brepnet` 清单在 train 与 val/test 之间约三成是几何完全相同的零件，不再用于评估）。开发与规则调整用 v8 validation，v8 test 留给方案冻结后的一次评估。发布 ABC 权重在 v8 validation 上的基线与同协议竞品比较见 `/mnt/d/hola_research/abc_baseline_20261126/REPORT.md`、`abc_competitor_vae_20261127/REPORT.md`。
 
 GT best-of-K 是 oracle 指标，不能当作可用的单次输出质量；同时说明实际选择策略。原始解码质量与修复后的质量分开。比较 agent 与神经模型时，记录各自可用的工具和修复预算。
 
