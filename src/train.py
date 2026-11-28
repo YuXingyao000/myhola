@@ -32,6 +32,8 @@ import torch
 from lightning_fabric import seed_everything
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
+from torchmetrics import MetricCollection
+from torchmetrics.classification import BinaryF1Score, BinaryPrecision, BinaryRecall
 
 import pytorch_lightning as pl
 from pytorch_lightning import Trainer
@@ -228,6 +230,14 @@ class UnifiedTrainer(pl.LightningModule):
         self.batch_size: int = cfg.trainer.batch_size
         self.num_workers: int = cfg.trainer.num_workers
         self.learning_rate: float = cfg.trainer.learning_rate
+
+        self.validation_adjacency = None
+        if cfg.trainer.get("log_validation_adjacency", False):
+            self.validation_adjacency = MetricCollection({
+                "adj_precision": BinaryPrecision(),
+                "adj_recall": BinaryRecall(),
+                "adj_f1": BinaryF1Score(),
+            }, prefix="val/")
 
         # --- Output directory ---
         self.log_root = Path(cfg.trainer.get("run_dir") or cfg.trainer.output_dir)
@@ -749,10 +759,15 @@ class UnifiedTrainer(pl.LightningModule):
                 loss, _data = self.model(batch, v_test=False, v_use_mean=not is_training)
                 return loss
             run_validation_inference = self.cfg.trainer.vae_validation_inference
-            loss, _data = self.model(
+            loss, reconstruction = self.model(
                 batch,
                 v_test=(not is_training and run_validation_inference),
             )
+            if not is_training and self.validation_adjacency is not None:
+                self.validation_adjacency.update(
+                    reconstruction["pred_face_adj"], reconstruction["gt_face_adj"],
+                )
+                self.log_dict(self.validation_adjacency, on_step=False, on_epoch=True)
             return loss
 
         elif self.stage == "diffusion":

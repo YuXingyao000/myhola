@@ -247,7 +247,7 @@ class AutoEncoder_dataset3(torch.utils.data.Dataset):
         self.conditional_data_root = Path(condition_root) if self.condition else None
         self.cached_condition = v_conf["cached_condition"]
         if v_training_mode == "validation":
-            self.is_aug = 0
+            self.is_aug = v_conf.get("validation_is_aug", 0)
             self.cached_condition = False
 
         # Check data
