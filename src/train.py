@@ -155,6 +155,13 @@ def _validate_evaluation_devices(cfg: DictConfig) -> None:
         )
 
 
+def _svr_data_provenance(cfg: DictConfig) -> dict:
+    from src.datasets.preference import gt_data_provenance, preference_data_provenance
+    if cfg.model.name == "FlowMatchingSVR":
+        return gt_data_provenance(cfg.dataset)
+    return preference_data_provenance(cfg.dataset)
+
+
 def _load_dataset_class(cfg: DictConfig):
     """
     Dynamically load a dataset class based on config.
@@ -189,12 +196,11 @@ class UnifiedTrainer(pl.LightningModule):
     def __init__(self, cfg: DictConfig):
         super().__init__()
         self.cfg = cfg
-        if cfg.model.name == "PreferenceDiffusion":
-            from src.datasets.preference import preference_data_provenance
-            provenance = preference_data_provenance(cfg.dataset)
+        if cfg.model.name in {"PreferenceDiffusion", "FlowMatchingSVR"}:
+            provenance = _svr_data_provenance(cfg)
             expected = cfg.dataset.get("provenance")
             if expected is not None and provenance != dict(expected):
-                raise ValueError("Preference data changed after prepare_run.")
+                raise ValueError("SVR training data changed after prepare_run.")
             OmegaConf.update(cfg.dataset, "provenance", provenance, force_add=True)
         self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
 
@@ -290,7 +296,7 @@ class UnifiedTrainer(pl.LightningModule):
                     "A fresh frozen-encoder UV run needs model.init_uv_decoder_checkpoint "
                     "or a strict model.checkpoint; refusing to freeze a random encoder."
                 )
-        if cfg.model.name == "PreferenceDiffusion":
+        if cfg.model.name in {"PreferenceDiffusion", "FlowMatchingSVR"}:
             from src.common.io import sha256_file
             if (not has_resume and "init_preference_checkpoint" in model_cfg.keys()
                     and not model_cfg.get("init_preference_checkpoint")):
@@ -298,17 +304,21 @@ class UnifiedTrainer(pl.LightningModule):
             if cfg.trainer.init_from_checkpoint:
                 raise ValueError("Use model.init_preference_checkpoint for a new DPO run, or resume_from_checkpoint.")
             if cfg.eval.enabled or cfg.trainer.evaluate or cfg.trainer.diffusion_validation_inference:
-                raise ValueError("Preference training exposes sample_latents(); STEP evaluation requires the explicit original VAE pipeline.")
+                raise ValueError("Use the SVR inference entry point with the published VAE for STEP evaluation.")
             if has_resume:
                 saved = torch.load(str(resume), map_location="cpu", mmap=True, weights_only=False)
                 if dict(cfg.dataset.provenance) != saved["hyper_parameters"]["dataset"]["provenance"]:
-                    raise ValueError("Cannot resume preference training with a changed pair pool/protocol.")
+                    raise ValueError("Cannot resume SVR training with changed data provenance.")
                 saved_model_cfg = saved["hyper_parameters"]["model"]
+                if saved_model_cfg["name"] != model_cfg.name:
+                    raise ValueError("Resume requires the same SVR training objective")
                 if (saved_model_cfg.get("geometry") or {}).get("enabled") or saved_model_cfg.get("model_source") == "photo":
                     raise ValueError("Expected a grey SVR DPO checkpoint without auxiliary geometry loss")
                 if model_cfg.get("middle_block_passes", 1) != saved_model_cfg.get("middle_block_passes", 1):
                     raise ValueError("Cannot resume DPO with different middle block passes")
-                if any(model_cfg[key] != saved_model_cfg[key] for key in ("beta_dpo", "preference_weight")):
+                if model_cfg.name == "PreferenceDiffusion" and any(
+                    model_cfg[key] != saved_model_cfg[key] for key in ("beta_dpo", "preference_weight")
+                ):
                     raise ValueError("Cannot resume with a different DPO objective")
                 OmegaConf.update(
                     model_cfg, "legacy_model_config", saved_model_cfg["legacy_model_config"], force_add=True,
@@ -320,7 +330,7 @@ class UnifiedTrainer(pl.LightningModule):
                 raise ValueError("Initial SVR checkpoint differs from the preference generation checkpoint.")
             OmegaConf.update(model_cfg, "restoring_checkpoint", bool(has_resume), force_add=True)
         self.model = build_model(model_cfg, cfg.condition)
-        if cfg.model.name == "PreferenceDiffusion":
+        if cfg.model.name in {"PreferenceDiffusion", "FlowMatchingSVR"}:
             # 恢复只依赖自身 checkpoint 的架构/权重，不重新读取旧 SVR 权重。
             OmegaConf.update(cfg.model, "legacy_model_config", self.model.legacy_model_config, force_add=True)
             if not has_resume and model_cfg.get("init_preference_checkpoint"):
@@ -696,11 +706,8 @@ def main(cfg: DictConfig):
     if evaluating:
         OmegaConf.update(cfg, "eval.output_dir", str(predictions_directory(cfg, Path(log_dir))))
         logger.info("Raw predictions will be saved to %s", cfg.eval.output_dir)
-    if cfg.model.name == "PreferenceDiffusion":
-        from src.datasets.preference import preference_data_provenance
-        OmegaConf.update(
-            cfg.dataset, "provenance", preference_data_provenance(cfg.dataset), force_add=True,
-        )
+    if cfg.model.name in {"PreferenceDiffusion", "FlowMatchingSVR"}:
+        OmegaConf.update(cfg.dataset, "provenance", _svr_data_provenance(cfg), force_add=True)
     run_record = prepare_run(cfg, Path(log_dir))
 
     # --- Logger ---

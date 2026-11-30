@@ -25,13 +25,13 @@ def read_split(path: str | Path) -> list[str]:
     return identities
 
 
-def preference_data_provenance(config: dict) -> dict:
-    """只接受本轮生产协议；记录内容哈希，而不把文件路径当成数据版本。"""
-    manifest = Path(config["pairs_manifest"]).resolve()
-    status = json.loads((manifest.parent / "status.json").read_text())
+def gt_data_provenance(config: dict) -> dict:
+    """Verify the source SVR, splits and rotation-0 GT cache independently of preference labels."""
+    cache = Path(config["cached_latent_root"]).resolve()
+    status = json.loads((cache.parent / "status.json").read_text())
     if status["status"] != "complete":
-        raise ValueError("Preference generation must complete before training reads its pair pool.")
-    protocol_path = manifest.parent / "metadata/protocol.json"
+        raise ValueError("GT cache generation must be complete before training.")
+    protocol_path = cache.parent / "metadata/protocol.json"
     protocol_bytes = protocol_path.read_bytes()
     protocol = json.loads(protocol_bytes)
     recorded_fingerprint = protocol.pop("fingerprint")
@@ -47,11 +47,9 @@ def preference_data_provenance(config: dict) -> dict:
             raise ValueError(f"{field} differs from the recorded generation split.")
     if Path(config["condition_data_root"]).resolve() != Path(protocol["condition_data_root"]):
         raise ValueError("Condition image root differs from the generation protocol.")
-    if Path(config["cached_latent_root"]).resolve() != manifest.parent / "gt_cache":
+    if cache.name != "gt_cache":
         raise ValueError("Use this generation run's freshly encoded gt_cache.")
     return {
-        "pairs_manifest": str(manifest),
-        "pairs_manifest_sha256": sha256_file(manifest),
         "generation_protocol": str(protocol_path),
         "generation_protocol_sha256": hashlib.sha256(protocol_bytes).hexdigest(),
         "generation_fingerprint": recorded_fingerprint,
@@ -59,6 +57,14 @@ def preference_data_provenance(config: dict) -> dict:
         "train_list_sha256": hashlib.sha256(Path(config["train_dataset"]).read_bytes()).hexdigest(),
         "validation_list_sha256": hashlib.sha256(Path(config["val_dataset"]).read_bytes()).hexdigest(),
     }
+
+
+def preference_data_provenance(config: dict) -> dict:
+    manifest = Path(config["pairs_manifest"]).resolve()
+    if Path(config["cached_latent_root"]).resolve() != manifest.parent / "gt_cache":
+        raise ValueError("Use the pair generation run's own GT cache.")
+    return {**gt_data_provenance(config), "pairs_manifest": str(manifest),
+            "pairs_manifest_sha256": sha256_file(manifest)}
 
 
 def random_duplicate_padding(mean: torch.Tensor, max_faces: int = 30) -> torch.Tensor:
@@ -70,14 +76,16 @@ def random_duplicate_padding(mean: torch.Tensor, max_faces: int = 30) -> torch.T
     return mean[indices[torch.randperm(max_faces)]]
 
 
-class PreferenceDataset(Dataset):
-    """一个 GT 对象 + 独立均匀抽取的一个偏好对；验证只读取 GT。"""
+class SVRGroundTruthDataset(Dataset):
+    """Grey view 0 and the corresponding published VAE posterior means."""
+
+    data_provenance = staticmethod(gt_data_provenance)
 
     def __init__(self, training_mode: str, config: dict):
-        self.provenance = preference_data_provenance(config)
+        self.provenance = self.data_provenance(config)
         expected = config.get("provenance")
         if expected is not None and self.provenance != dict(expected):
-            raise ValueError("Preference data changed after the training invocation was recorded.")
+            raise ValueError("SVR data changed after the training invocation was recorded.")
         split_keys = {"training": "train_dataset", "validation": "val_dataset", "testing": "test_dataset"}
         self.identities = read_split(config[split_keys[training_mode]])
         self.training_mode = training_mode
@@ -85,6 +93,39 @@ class PreferenceDataset(Dataset):
         self.image_root = Path(config["condition_data_root"])
         self.epoch_scale = int(config["epoch_scale_factor"]) if training_mode == "training" else 1
         self.transform = svr_image_transform()
+
+    def __len__(self) -> int:
+        return len(self.identities) * self.epoch_scale
+
+    def _image(self, image_id: str) -> torch.Tensor:
+        image = load_image_view(
+            self.image_root / image_id / "imgs.npz", "svr_imgs", 0, read_single_view=True,
+        )
+        return self.transform(image)
+
+    def __getitem__(self, index: int) -> dict:
+        image_id = self.identities[index % len(self.identities)]
+        path = self.latent_root / f"{image_id}_0" / "features.npy"
+        stats = np.load(path, allow_pickle=False)
+        if stats.ndim != 2 or stats.shape[1] != 64 or not np.isfinite(stats).all():
+            raise ValueError(f"Expected finite mean32/std32 cache: {path}")
+        return {
+            "v_prefix": image_id,
+            "gt_latent": random_duplicate_padding(torch.from_numpy(stats[:, :32].copy()).float()),
+            "gt_image": self._image(image_id),
+        }
+
+    @staticmethod
+    def collate_fn(batch: list[dict]) -> dict:
+        return default_collate(batch)
+
+
+class PreferenceDataset(SVRGroundTruthDataset):
+    """One GT object and one independently sampled offline preference pair."""
+    data_provenance = staticmethod(preference_data_provenance)
+
+    def __init__(self, training_mode: str, config: dict):
+        super().__init__(training_mode, config)
         self.pairs: list[dict] = []
         if training_mode == "training":
             manifest = Path(config["pairs_manifest"]).resolve()
@@ -108,15 +149,6 @@ class PreferenceDataset(Dataset):
                 for field in ("winner_path", "loser_path"):
                     row[field] = manifest.parent / row[field]
 
-    def __len__(self) -> int:
-        return len(self.identities) * self.epoch_scale
-
-    def _image(self, image_id: str) -> torch.Tensor:
-        image = load_image_view(
-            self.image_root / image_id / "imgs.npz", "svr_imgs", 0, read_single_view=True,
-        )
-        return self.transform(image)
-
     @staticmethod
     def _generated_latent(path: Path) -> torch.Tensor:
         values = np.load(path, allow_pickle=False)
@@ -125,16 +157,7 @@ class PreferenceDataset(Dataset):
         return torch.from_numpy(values)
 
     def __getitem__(self, index: int) -> dict:
-        image_id = self.identities[index % len(self.identities)]
-        path = self.latent_root / f"{image_id}_0" / "features.npy"
-        stats = np.load(path, allow_pickle=False)
-        if stats.ndim != 2 or stats.shape[1] != 64 or not np.isfinite(stats).all():
-            raise ValueError(f"Expected finite mean32/std32 cache: {path}")
-        item = {
-            "v_prefix": image_id,
-            "gt_latent": random_duplicate_padding(torch.from_numpy(stats[:, :32].copy()).float()),
-            "gt_image": self._image(image_id),
-        }
+        item = super().__getitem__(index)
         if self.training_mode == "training":
             pair = self.pairs[torch.randint(len(self.pairs), ()).item()]
             item.update({
@@ -145,7 +168,3 @@ class PreferenceDataset(Dataset):
                 "pair_type": pair["pair_type"],
             })
         return item
-
-    @staticmethod
-    def collate_fn(batch: list[dict]) -> dict:
-        return default_collate(batch)

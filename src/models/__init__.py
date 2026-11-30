@@ -55,6 +55,7 @@ _MODEL_LOADERS: Dict[str, Any] = {
     "AutoEncoder_light_exp": _lazy_import(
         "src.models.vae", "AutoEncoder_light_exp"
     ),
+    "FlowMatchingSVR": _lazy_import("src.models.diffusion.flow", "FlowMatchingSVR"),
     "PreferenceDiffusion": _lazy_import(
         "src.models.diffusion.preference", "PreferenceDiffusion"
     ),

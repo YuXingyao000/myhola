@@ -47,6 +47,8 @@ python -m src.train --config-name train_diffusion_preference_continue \
 
 去噪主干见 [SVRDenoiser](src/models/diffusion/denoiser.py)，DPO 公式见 [diffusion_dpo_loss](src/models/diffusion/losses.py)。[PreferenceDiffusion.forward](src/models/diffusion/preference.py) 把独立 GT 的 epsilon MSE 与同图 winner/loser 的 DPO loss 相加（β=20，权重=1）。整理前的照片、逐层 cross-attention、拓扑与几何辅助实验保存在 Git 提交 `1a42dbca`。
 
+灰模研究的两个四卡实验共用相同的 rotation-0 GT。Loop 用 `train_diffusion_loop_svr` 和首轮 DPO checkpoint，在 policy 的第 7–18 层共执行三遍，冻结 reference 仍走 24 层。纯 GT Flow Matching 用 `train_diffusion_flow_svr` 从发布版 24 层 SVR 初始化，训练直线路径速度，推理用 `--flow-weights <checkpoint>`，固定 32 次 Euler 网络调用。实验协议与指标在 `/mnt/d/hola_research/diffusion/svr_flow_loop_20261130/`。
+
 ### 当前保留的 VAE 代码入口
 
 保留方案集中在 `main`；下表中的模型独立选择，不会互相叠加。模型训练状态和质量结论以各自运行记录为准。

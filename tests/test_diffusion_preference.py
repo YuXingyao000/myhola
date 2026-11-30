@@ -15,7 +15,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from torch import nn
 
-from src.datasets.preference import PreferenceDataset, preference_data_provenance
+from src.datasets.preference import PreferenceDataset, SVRGroundTruthDataset, preference_data_provenance
 from src.models.diffusion.preference import PreferenceDiffusion
 from src.models.diffusion.denoiser import SVRDenoiser
 from src.models.diffusion.losses import diffusion_dpo_loss
@@ -250,6 +250,17 @@ class PreferenceDatasetTests(unittest.TestCase):
         (self.root / "metadata").mkdir()
         (self.root / "metadata/protocol.json").write_text(json.dumps(self.protocol))
         (self.root / "status.json").write_text('{"status":"complete"}')
+
+    def test_flow_training_reads_only_gt_for_all_training_ids(self):
+        del self.config["pairs_manifest"]
+        for name in ("winner.npy", "loser.npy", "pairs.jsonl"):
+            (self.root / name).unlink()
+        dataset = SVRGroundTruthDataset("training", self.config)
+        self.assertEqual(len(dataset), 2)
+        self.assertNotIn("pairs_manifest", dataset.provenance)
+        for item in (dataset[0], dataset[1]):
+            self.assertEqual(set(item), {"gt_image", "gt_latent", "v_prefix"})
+            self.assertEqual(item["gt_latent"].shape, (30, 32))
 
     def test_generated_latents_keep_exact_order_gt_uses_all_identities(self):
         (self.root / "pairs.jsonl").write_text(json.dumps({**self.pair, "metrics_evidence": {"large": list(range(100))}}))
