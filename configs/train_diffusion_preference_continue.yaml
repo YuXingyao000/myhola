@@ -1,14 +1,10 @@
-# New run, fresh Adam, same old DPO/pair/reference as the geometry arm.
+# Second 5k stage: reuse the first policy, original reference and same dataset.
 defaults:
-  - train_diffusion_preference_geometry
+  - train_diffusion_preference
   - _self_
 
 model:
-  geometry:
-    enabled: false
-    weight: 0.0
+  init_preference_checkpoint: ???
 
 trainer:
   exp_name: diffusion_preference_continue
-  wandb:
-    name: diffusion_preference_continue_v1

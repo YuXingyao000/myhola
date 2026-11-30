@@ -1,27 +1,28 @@
-"""Diffusion 逐元素训练目标与可选 padding validity loss。"""
+"""Grey SVR diffusion preference objective. Each candidate is one 30 × 32 latent."""
 
-from __future__ import annotations
-
-from typing import Callable
-
-import torch
 from torch import Tensor
+import torch.nn.functional as F
 
 
-def compute_diffusion_losses(
-    prediction: Tensor,
-    target: Tensor,
-    timesteps: Tensor,
-    loss_fn: Callable[..., Tensor],
-    validity_loss: Tensor | None = None,
-) -> dict[str, Tensor]:
-    """汇总 [B, F, C] 逐元素损失，保留 trainer 消费的原字段与归约方式。"""
-    loss_item = loss_fn(prediction, target, reduction="none")
-    losses = {
-        "diffusion_loss": loss_item.mean(),
-        "t": torch.stack((timesteps, loss_item.mean(dim=1).mean(dim=1)), dim=1),
-    }
-    if validity_loss is not None:
-        losses["valid_loss"] = validity_loss
-    losses["total_loss"] = sum(value for key, value in losses.items() if key != "t")
-    return losses
+def per_sample_mse(prediction: Tensor, target: Tensor) -> Tensor:
+    """每个完整 [30,32] latent 等权，不按去重后的面数加权。"""
+    return (prediction.float() - target.float()).square().flatten(1).mean(1)
+
+
+def diffusion_dpo_loss(
+    policy_winner: Tensor,
+    policy_loser: Tensor,
+    reference_winner: Tensor,
+    reference_loser: Tensor,
+    beta: float,
+) -> tuple[Tensor, Tensor]:
+    """输入为逐样本 epsilon MSE；正 logit 表示偏好较 reference 改善。
+
+    沿用 Diffusion-DPO 官方实现的 uniform-t、mean-MSE 与 -beta/2 约定：
+    https://github.com/SalesforceAIResearch/DiffusionDPO/blob/main/train.py
+    beta 已是该简化目标的有效系数，不再额外乘 diffusion 步数。
+    """
+    policy_gap = policy_winner - policy_loser
+    reference_gap = reference_winner.detach() - reference_loser.detach()
+    logits = -0.5 * beta * (policy_gap - reference_gap)
+    return -F.logsigmoid(logits).mean(), logits

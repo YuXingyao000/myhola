@@ -61,8 +61,8 @@ src/
   common/       run 目录与溯源、逐对象预测导出、OCC 工具、io（sha256/json）、step_io
   preprocess/   DeepCAD／ABC 原始数据 → npz、可见性、cube24 旋转、shared boundary、UV 目标；splits/ 为固定清单
   datagen/      图片数据集生成：场景模板、room workflow、step1–4（Blender 5.2.2 + Codex 审阅）、retouch
-  datasets/     训练读取：brep.py（VAE 与 diffusion 数据集）、photo、spatial_photo、preference、photo_preference
-  preference/   DPO 偏好对生成管线（采样、评分、选择、观测重标注）
+  datasets/     训练读取：brep.py 等 VAE 数据集、preference.py（灰模 SVR 的 GT 和离线偏好对）
+  preference/   DPO 偏好对生成管线（灰模 SVR 采样、评分、选择）
   models/       vae/（VAE 包）、diffusion/（diffusion 包）、blocks.py（共享算子与 VAE 兼容导出）
   postprocess/  曲面／曲线拟合、裁剪、缝合、STEP 构造与检查
   eval/         指标、单视图／偏好／照片评估、step_metrics（原生 STEP 合法性与采样 CD）
@@ -71,7 +71,7 @@ tests/          单元与接口测试（pytest testpaths）
 tools/          仍在用的命令行工具与仓库检查（check_repo.py、migrate_checkpoint.py 等）
 ```
 
-当前单图路径：图片 → 冻结 DINOv2 的 CLS / patch tokens → 可训练图像投影；带时间嵌入的 noisy face latent → 24×（完整 TransformerEncoderLayer → 独立 image cross-attention residual）→ DDPM → 冻结 VAE → OCC 后处理。条件只剩 `single_img` 与 `none`；点云、草图、文本、多视图、Depth Anything 已删除。这是当前实现，不是未来架构要求，也不代表已训练或已提升重建质量。照片 baseline／DPO／spatial 模型通过 `models/diffusion/legacy.py` 从历史提交 `c2660c00` 解出旧源码构建原版 SVR 再初始化；其中 Pointnet2 导入改用环境安装的 `pointnet2_ops`，仓库不保留子模块或安装源码。
+灰模单图重建使用发布版 HoLa SVR 和两轮 DPO。冻结 DINOv2 的全局 CLS 投影到 256 维，与每个面的 768 维特征拼接，经过 24 层 Transformer 预测噪声。DDPM 采样后由发布版 VAE 解码，OCC 构造 STEP。当前 Transformer 与 DPO 目标分别在 `src/models/diffusion/denoiser.py` 和 `losses.py`。历史实验树见 `1a42dbca`。
 
 VAE 与 diffusion 内部结构的进一步整理另行讨论；目录内说明见 `src/AGENTS.md`、`src/preprocess/AGENTS.md`、`src/eval/AGENTS.md`、`src/models/SKILL.md`。
 
@@ -167,7 +167,7 @@ VAE 与 diffusion 内部结构的进一步整理另行讨论；目录内说明�
 
 环境定义为 `environment.yml`，常规安装为 `conda env create -f environment.yml`、`conda activate img2brep`、`pip install -e .`。先检查现有环境，不因阅读或文档任务自动重装。
 
-训练使用 `python -m src.train --config-name <config>`。当前先用灰模的逐层条件训练入口为 `configs/train_diffusion_layerwise_svr.yaml`，训练/验证 photo ratio 均为 0，仅读取 `imgs.npz["svr_imgs"]`，不要求或读取 `real_photo.npz`；保留原 `is_aug=false` 视角 0、VAE/cache 和 split。`train_diffusion_layerwise_real.yaml` 保留为生成图条件入口；正式运行显式设置数据/split、设备数、每卡 batch、seed 与 AE checkpoint。配置名含 `baseline` 不保证仍是旧架构，旧模型要回 baseline 分支复现。不要把 `train_diffusion_real.yaml` 名字当作协议保证：它继承的 overfit / validation 条件有陷阱，详见源码指南。VAE loader 已接受规范字段及显式旧别名，冲突值必须报错；仍需核对实际数据。新联合边界 decoder 的命令与迁移协议见 `/mnt/d/hola_research/joint_boundary/README.md`。
+训练使用 `python -m src.train --config-name <config>`。灰模 SVR 使用 `train_diffusion_preference` 和 `train_diffusion_preference_continue` 两个入口，各训练 5,000 步。第二轮通过 `model.init_preference_checkpoint` 初始化 policy。偏好对、训练参数和评估记录见 `blackboard/results/deepcad_svr_dpo.md`。VAE loader 已接受规范字段及显式旧别名，冲突值必须报错；仍需核对实际数据。新联合边界 decoder 的命令与迁移协议见 `/mnt/d/hola_research/joint_boundary/README.md`。
 
 保持既有模块职责；有理由改变边界时说明迁移。用 Python 3.10+、四空格、snake_case、显式配置与适当类型注解。不要把研究行为藏在路径猜测、checkpoint 名称或静默 fallback 中。
 

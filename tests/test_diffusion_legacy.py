@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import tempfile
-import time
 import unittest
 from types import SimpleNamespace
 
@@ -39,7 +38,7 @@ class OriginalGTEncodingTests(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.anchor = torch.nn.Parameter(torch.zeros(()))
-                self.df = 32
+                self.face_feature_dim = 32
                 self.gaussian_proj = torch.nn.Identity()
 
             def encode(self, batch, is_test):
@@ -61,7 +60,7 @@ class OriginalGTEncodingTests(unittest.TestCase):
         np.testing.assert_allclose(statistics[:, 32:], 2.0)
         self.assertEqual(statistics.dtype, np.float32)
         self.assertEqual(encoder.batch["edge_face_connectivity"].tolist(), [[1, 0, 1], [2, 1, 0]])
-        self.assertEqual(encoder.batch["num_face_record"].tolist(), [2])
+        self.assertEqual(encoder.batch["face_counts"].tolist(), [2])
         self.assertFalse(encoder.batch["attn_mask"].any())
         self.assertFalse(encoder.grad_enabled)
 
@@ -92,73 +91,27 @@ class LegacyNativeSamplingTests(unittest.TestCase):
         self.assertTrue(np.isfinite(encoded).all())
         self.assertTrue((encoded[:, 32:] > 0).all())
 
-    def test_same_seed_matches_native_inference(self):
-        import torchvision.transforms as transforms
+    @unittest.skipUnless(os.environ.get("IMG2BREP_DPO_TEST_REFERENCE"), "Archived per-CAD output required.")
+    def test_same_seed_matches_archived_dpo_output(self):
+        from src.models.diffusion.image_loading import load_image_view, svr_image_transform
+        from src.models.diffusion.legacy import load_preference_svr
 
-        torch.set_num_threads(1)
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        torch.backends.cudnn.benchmark = False
         device = torch.device("cuda:0")
-        checkpoint = os.environ["IMG2BREP_LEGACY_TEST_CHECKPOINT"]
+        torch.set_num_threads(2)
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+        model, _ = load_preference_svr(os.environ["IMG2BREP_LEGACY_TEST_CHECKPOINT"],
+                                      os.environ["IMG2BREP_DPO_TEST_CHECKPOINT"], device)
+        ref = Path(os.environ["IMG2BREP_DPO_TEST_REFERENCE"])
+        seed = json.loads((ref / "inference.json").read_text())["seed"]
         image_path = Path(os.environ["IMG2BREP_LEGACY_TEST_IMAGE"])
-        with np.load(image_path) as archive:
-            image = archive["svr_imgs"][0]
-        transform = transforms.Compose([
-            transforms.ToPILImage(), transforms.Resize((224, 224)), transforms.ToTensor(),
-            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
-        ])
-        image = transform(image)[None].to(device)
-        model, provenance = load_legacy_svr(checkpoint, device)
-        seed = 486731
-        original_step = model.noise_scheduler.step
-        captured = {}
-
-        def capture_final_latent(*args, **kwargs):
-            result = original_step(*args, **kwargs)
-            captured["latent"] = result.prev_sample
-            return result
-
-        model.noise_scheduler.step = capture_final_latent
-        torch.manual_seed(seed)
-        started = time.perf_counter()
-        with torch.no_grad():
-            native = model.inference(1, device, v_data={"conditions": {
-                "imgs": image[:, None], "img_id": torch.zeros((1, 1), dtype=torch.long, device=device),
-            }})[0]
-        native_latent = captured["latent"][0].cpu()
-        native_seconds = time.perf_counter() - started
-        model.noise_scheduler.step = original_step
-        cpu_rng = torch.random.get_rng_state()
-        cuda_rng = torch.cuda.get_rng_state(device)
-        started = time.perf_counter()
-        sample = sample_candidates(model, image, [seed])[0]
-        torch.cuda.synchronize(device)
-        sample_seconds = time.perf_counter() - started
+        image = svr_image_transform()(load_image_view(image_path, "svr_imgs", 0, read_single_view=True))
+        cpu_rng, cuda_rng = torch.random.get_rng_state(), torch.cuda.get_rng_state(device)
+        result = sample_candidates(model, image[None], [seed])[0]
         self.assertTrue(torch.equal(cpu_rng, torch.random.get_rng_state()))
         self.assertTrue(torch.equal(cuda_rng, torch.cuda.get_rng_state(device)))
-        self.assertTrue(torch.equal(native_latent, sample["latent"]))
-        self.assertEqual(sample["latent"].shape, (30, 32))
-        for key, value in native.items():
-            expected = value.cpu().numpy() if torch.is_tensor(value) else np.asarray(value)
-            np.testing.assert_array_equal(expected, sample["raw"][key], err_msg=key)
-        np.testing.assert_array_equal(
-            sample["latent"][sample["latent_keep_indices"]].numpy(), sample["raw"]["face_features"],
-        )
-        result = {
-            "source_commit": provenance["source_commit"], "checkpoint": checkpoint,
-            "seed": seed, "image": str(image_path), "latent_bitwise_equal": True,
-            "raw_bitwise_equal": True, "caller_rng_preserved": True,
-            "native_seconds": native_seconds, "sample_seconds": sample_seconds,
-            "latent_keep_indices": sample["latent_keep_indices"].tolist(),
-            "geometry_keep_indices": sample["geometry_keep_indices"].tolist(),
-            "raw_shapes": {key: list(value.shape) for key, value in sample["raw"].items()},
-        }
-        report = os.environ.get("IMG2BREP_LEGACY_TEST_REPORT")
-        if report:
-            Path(report).write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(result), flush=True)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        np.testing.assert_array_equal(result["latent"].numpy(), np.load(ref / "latent.npy"))
+        with np.load(ref / "data.npz") as expected:
+            self.assertEqual(set(result["raw"]), set(expected.files))
+            for name in expected.files:
+                np.testing.assert_array_equal(result["raw"][name], expected[name], err_msg=name)

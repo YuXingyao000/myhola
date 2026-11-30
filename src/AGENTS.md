@@ -7,8 +7,9 @@
 - `train.py`：`python -m src.train`，`UnifiedTrainer` 根据 `model.stage` 分派 VAE / diffusion，数据类通过 `dataset.name` 查找。
 - 多卡由 `trainer.devices` 启用，W&B 仅记录；`batch_size`／`num_workers` 按卡计。joint-boundary frozen 默认 8 卡 × batch 32，joint 每卡 batch 4；改变全局 batch 后要重新核对样本曝光预算。正式测试／NPZ 导出暂要求 `trainer.devices=1`，避免 distributed sampler 补齐产生重复输出。变长 packed geometry 配置关闭 `trainer.cudnn_benchmark`，其他配置保留原行为。
 - 所有训练入口默认使用 `${IMG2BREP_RUNS_ROOT:-/mnt/d/hola_runs}/<exp_name>/<UTC 时间戳>`。`trainer.run_dir` 指定完整路径；续训／测试显式提供 `trainer.resume_from_checkpoint`，恢复原 run。`trainer.output_dir` 始终表示输出根，不被 Hydra 改写成 run。运行目录和逐对象 NPZ 合同分别由 `common/run_management.py`、`common/prediction_export.py` 管理。
-- `models/__init__.py`：`build_model`；主模型在 `models/vae/` 与 `models/diffusion/model.py`。旧 `models/diffusion*.py` 兼容导出已删除。
-- `inference.py`：独立推理工具，手工配置已切到逐层 image cross-attention，单图输入为 `[B,3,224,224]`。权重通过 `load_diffusion_state_dict` 加载，保留独立指定的 VAE，严格检查其余 key；仍需核对训练时的完整配置，不能认为手写默认值完整复现任意 run。
+- `models/__init__.py`：`build_model`；主模型在 `models/vae/` 与 `models/diffusion/preference.py`。旧 `models/diffusion*.py` 兼容导出已删除。
+- `inference.py` 读取图片、发布版 SVR 和 DPO 权重，输出去噪、VAE 解码后的几何与 `recover_v1` STEP。
+
 - `evaluate.py`：`python -m src.evaluate`；`postprocess/` 完成解码后预测整理与 OCC B-Rep 构造，阶段、索引及周期修复约定见 [postprocess/AGENTS.md](postprocess/AGENTS.md)。
 - 行为配置归属 `configs/model/`、`dataset/`、`condition/`、`trainer/`、`datagen/`（偏好对生成）；不要复活已移除的 `model.py`、`diffusion_model.py`、`train_diffusion.py` 入口。
 
@@ -65,80 +66,18 @@ mean初始化近等价，随机重参数采样分布不等价。sum KL系数5e-7
 
 2026-11-26 Encoder pcurve输入实验：`train_vae_pcurve_input` / `AutoEncoder_pcurve_input`只在原light Encoder的GAT后增加原生UV曲线输入。每条16点pcurve编码512维；每面query读取自身多条curve KV，4层cross-attention（8heads、FFN2048），零初始化512→32残差加回；原global/posterior/Decoder/teacher及9项loss不变。`PcurveInputDataset`保留legacy几何/负例，native_pcurve_v4只提供UV/owner（含seam），检查源NPZ hash，不替换三维边GT。新增21,066,784参数，全量训练；`init_hola_checkpoint`严格加载发布权重，完整checkpoint/resume严格加载且不重开旧来源。配置对齐发布版AdamW/lr1e-4/wd.01/FP32/8×48；新trainer optimizer默认仍Adam/wd0。完整结构、数据与实际训练状态见 `/mnt/d/hola_research/encoder_pcurve_input_20261126/ARCHITECTURE.md` 和 README；不据预检宣称研究收益。
 
-## Diffusion：实际数据流
+## 灰模 SVR 与 DPO
 
-1. `datasets/brep.py:Diffusion_dataset` 读取 cache 并完成 padding；`models/diffusion/latents.py:LatentProvider` 取 mean，或用 std 采样。非 cache 分支调用冻结 VAE 再由 padder 打包。
-2. `models/diffusion/model.py` 对 `[B, F, 32]` 加噪；默认 DDPM 1000 steps、epsilon prediction、L2 loss；损失汇总与采样分别在 `losses.py` / `sampling.py`。
-3. `models/diffusion/conditioning.py` 只支持 `single_img` 与 `none`（无条件）；点云、草图、文本、多视图条件已于 2026-10-30 删除，其他类型显式报错。
-4. `models/diffusion/image_encoder.py` 冻结 DINOv2 ViT-L，224 输入得到 257 个 token（CLS + 256 patches），再训练 projection。Depth Anything V2 backbone 已删除。
-5. `models/diffusion/denoiser.py` 先将 noisy latent 投影为 `[B,30,768]`，在主干入口加 timestep embedding `[B,1,768]`。保留 24 个完整 TransformerEncoderLayer（pre-LN self-attention + residual、pre-LN FFN + residual），每层后由 `fusion.py` 的独立 image cross-attention 再查询共享图像 memory；各层 Q=768，K/V 从 `condition.output_dim`（默认 1024）投影到 768，12 heads。
-6. 每个 DDPM timestep 都运行 24 组 encoder + cross-attention；推理图像编码一次。首个 image query 已含 t，但没有逐层另加 t 或 adaLN。24 组后执行最终 LN 与输出投影。旧前端 4 层 fuser、全局 alignment 及未用的 camera 参数已移除。
-7. 采样后筛选／去重 face latent，交给冻结 VAE 解码。当前 diffusion loss 不直接优化 OCC solid validity，也没有直接渲染重投影损失。
+1. `datasets/preference.py` 读取 rotation 0 的 GT posterior mean，随机复制并打乱到 30 个面 slot。偏好对取同图生成的两个原始 30×32 latent。训练和推理都读取同一视图的 RGB，并缩放到 224×224。
+2. `models/diffusion/denoiser.py` 定义全局 CLS 条件的去噪网络。冻结 DINOv2 的 1024 维 CLS 投影为 256 维，与每个 slot 的 768 维 noisy face 特征拼接。加时间嵌入后，24 层 pre-LN Transformer（1024 宽、16 头、FFN 2048）预测每个 slot 的 32 维噪声。
+3. `models/diffusion/preference.py` 组装 GT epsilon MSE 和偏好损失，公式在 `losses.py`。winner/loser 共用时间步和噪声，训练仅更新 policy。第二轮从第一轮 step 5,000 初始化 policy，继续使用发布 reference 和新的 Adam。
+4. `models/diffusion/legacy.py` 严格加载发布权重和 DPO 权重，逐图采样 1,000 步，去重并用发布 VAE 解码；推理只需图像、权重和 seed。每图一次和 `recover_v1` 对应历史 3,505 件 validation 的比较协议。
 
-当前配置为 `model.denoiser.conditioning=layerwise_cross_attention`，条件维度直接来自 `condition.output_dim`。
-当前先用 `train_diffusion_layerwise_svr.yaml`：训练/验证 photo ratio 均为 0，只读 `imgs.npz["svr_imgs"]`，不要求或读取 `real_photo.npz`；保持 `is_aug=false` 的视角 0 与对应 cache。`train_diffusion_layerwise_real.yaml` 保留生成图条件入口；`baseline` 文件名不保证旧模型。
-SVR 吞吐配置与本机验证见 [说明](/mnt/d/hola_research/diffusion/throughput/README.md)：首视图局部解压、省略未使用原图、每进程 CPU 线程4、DDP unused 检测关闭；逐步日志为 rank-0 local loss，全局 epoch/validation loss 仍聚合。`trainer.diffusion_validation_inference` 默认关闭且永远跳过 sanity；正常 validation/选模不变。显式暂存工具仅复制 train/validation 的灰模图与 rotation-0 latent，切换 photo/augmentation/test 前必须更换数据根目录。
-旧 `condition_fuser` 配置显式报错。历史 baseline tag `archive/2026-10-16/codex/diffusion-modular-baseline`（`b67c5d8e`）保留旧实现；旧 checkpoint 不能直接用于本架构 resume，不能用 `strict=False` 跳过新增层或旧 fuser 权重。
-`load_diffusion_state_dict` 只允许省略独立 VAE 权重，严格检查其余参数；不会用 diffusion checkpoint 内的 AE 覆盖单独加载的 AE。
-`/mnt/d/hola_research/diffusion/VALIDATION.json` 是旧模块拆分的等价性报告，不是新架构的验证或效果报告；新接口验证见同目录 `LAYERWISE_VALIDATION.json`。
-
-`train_diffusion_adaln_photo` 是独立的原 concat baseline 条件调制实验，模型为
-`AdaLNPreferenceDiffusion`；不经过上面的逐层 cross-attention 路径。
-`models/diffusion/adaln.py` 保留旧 24 层／1024 维主干与五个模块的 state keys，
-新增每层 `1280→256→6144` MLP，读取图像256与时间1024；六组增量作用于旧
-affine LN 和 attention／FFN 残差，门为 `1+delta`，末层零初始化。
-照片 DPO policy 通过 `model.init_preference_checkpoint` 严格继承；reference
-仍是 photo310k，训练沿用 GT epsilon MSE + DPO。`model.checkpoint` 严格加载完整
-AdaLN 权重；resume 只读自身 checkpoint，不重复初始化旧来源。
-协议与验证边界见 `/mnt/d/hola_research/diffusion/baseline_adaln_20261102/ARCHITECTURE.md`。
-
-`train_diffusion_adaln_zero_photo` 是独立的纯 GT 照片实验，模型为
-`AdaLNZeroPhotoDiffusion`；不加载偏好对或 reference。`adaln_zero.py` 保留原
-CLS256 + latent768 入口与 24 层主干，块内 LN 无 affine、dropout 为 0，
-每层 `1280→256→6144` 产生 shift/scale/gate，残差门直接乘且初值为 0。
-`init_photo_checkpoint` 从严格加载的健康 photo310k 复用参数，仅弃用 96 个
-块内 LN affine tensors；这不保持原函数，使用新 optimizer/run。完整 checkpoint
-及 resume 严格核对结构与数据 provenance，恢复时不再次读取初始化来源。
-`PhotoGTOnlyDataset` 训练读取原冻结 CLS/mean cache，validation 从独立
-`photo_gt_validation_v1` manifest 读取完整清单及在线照片；不使用 cache 内的
-validation100。协议见 `/mnt/d/hola_research/diffusion/adaln_zero_gt_20261104/ARCHITECTURE.md`。
-固定 step checkpoint 只在间隔及正常训练结束保存；短 epoch 不隐式触发多 GB 写盘。
-
-`train_diffusion_controlnet_photo` 在完整纯 GT AdaLN checkpoint 上训练局部图像控制支路。
-`controlnet.py` 冻结完整原主干，并深拷贝对应的24层作为连续控制状态；每层用latent作Q、
-DINO patches作K/V，经零初始化Linear注入同序主干slots。原CLS concat与已学AdaLN门保留。
-`controlnet_photo.py` 只训练GT epsilon MSE；初始化用`model.init_adaln_checkpoint`，完整新权重
-用`model.checkpoint`，续训用`trainer.resume_from_checkpoint`，后两者不再读取原初始化文件。
-`PhotoGTImageDataset` 使用原latent cache、逐图哈希和独立完整validation manifest，CLS/patch
-由同一次在线DINO前向取得。新旧数据provenance分层保存；旧模型不能作为新结构直接resume。
-正式batch必须显式指定；冻结主干后续计算仍需向控制残差反传。模型不内置VAE/OCC，
-`load_controlnet_photo`与`sample_latents`提供严格加载及原DDPM1000采样接口。
-
-## Face padding 与 topology 的共同契约
-
-- 默认 random padding 复制真实面并随机排列到 30 slots；mask 全为 true。`RandomFacePadder.postprocess()` 用 latent 距离阈值去重，面数由此间接产生。
-- zero padding 有 validity head；当前训练输入 denoiser prediction，推理输入最终 latent。epsilon prediction 下两种输入分布不同，切换 padding 不能假设等价。
-- Oracle adjacency 在 dataset 中通过同一 padding index 重排。新增 face-level 标签也必须使用相同映射。
-- 当前 `LearnedTopologyPredictor` 从图像 CLS 预测固定 slots 的 adjacency；默认 learned 配置仍用随机 latent 排列，没有显式 slot matching。先解决对应关系，再讨论预测精度或 attention 强度。
-- `/mnt/d/hola_research/experiments/2026-06-19/cvae_diffusion_two_step.py` 读取 GT adjacency 计算 canonical ordering，并使用 GT 面数恢复预测；只能作为带 GT 信息的诊断路径，不能当作部署时纯照片推理。
-- `source: gt_adjacency` 是 oracle；`source: learned` 读 raw `conditions["imgs"]`。存在预测缓存或 `freeze=false` 不表示已经实现 topology BCE 联合目标；当前 `Diffusion.forward()` 没有自动加入这些辅助损失。
-- additive bias `+2` 将相同 base logit 下的未归一化 attention mass 乘 `exp(2)`；`log_multiplier` 使用 `log(1 + (max_multiplier-1)*P)`。这不保证 feature 输出被相同比率约束。旧数值解释错误不等于已经证明 two-step 退化的原因。
-- `dataset.topology_visibility_weighted` 当前用 `min(v_i,v_j)` 修改 oracle adjacency；它不是完整的 visible/hidden 分解模型，也不同于实验脚本中的 visibility-weighted BCE。
-
-## 已知配置漂移（2026-10-09 源码审计）
-
-| 区域 | 使用前要处理的问题 |
-|---|---|
-| `configs/train_diffusion_real.yaml` | 继承 `is_overfit=true`、`validation_real_photo_ratio=0.0`；额外写的 `scale_factor` 不被 diffusion loader 读取 |
-| `configs/train_diffusion_baseline_real.yaml` | 显式修正 overfit 与 real-photo validation，但有历史机器路径和 8-GPU 设置，需要 overrides |
-| `AutoEncoder_dataset3` | 支持规范 `raw_data_root`／`epoch_scale_factor`／`condition_name`／`condition_data_root` 及旧别名；双定义冲突报错 |
-| cached condition | 当前图像分支读取 `imgs`，不能只打开 cached flag 就假定特征缓存可替代图像 |
-
-Diffusion loader 字段为 `raw_data_root`、`cached_latent_root`、`condition_data_root`、`train_dataset`、`val_dataset`、`test_dataset`、`epoch_scale_factor`。记录实际解析配置和实际消费字段；配置解析成功不代表数据语义正确。
+训练时的真实面数用于 GT 打包。面顺序没有固定语义，任何面级标签或邻接都应使用相同的 slot 映射。换 VAE 后须核对 cache、decoder 和 diffusion 的表示兼容性。
 
 ## 修改与验证
 
-Diffusion 实现在 `models/diffusion/`：cache 在 `latents.py`，padding 在 `padding.py`，编码选择在 `conditioning.py`，图像编码在 `image_encoder.py`，单层 image cross-attention 在 `fusion.py`，24 组路由及去噪主干在 `denoiser.py`，可选拓扑在 `topology.py`，装配／loss／采样分别在 `model.py` / `losses.py` / `sampling.py`。旧 `models/diffusion*.py` 兼容导出已删除；不恢复已删除的 fuser / alignment。说明与验证见 `/mnt/d/hola_research/diffusion/`；后续新增完整架构可建新模块与显式 config。
+`AutoEncoder_dataset3` 支持规范字段 `raw_data_root`、`epoch_scale_factor`、`condition_name`、`condition_data_root` 及旧别名，双定义冲突报错。
 
 重设计交代训练／推理各自可得的信息、face correspondence、mask、相机约定、输出表示、checkpoint 迁移及最终评估。联合 geometry/topology 训练可以作为新方向，需明确损失语义和权重，不沿用旧指南中限制联合训练的默认立场。
 

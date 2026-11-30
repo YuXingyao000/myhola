@@ -2,7 +2,7 @@
 
 从单张图片重建 B-Rep，并构建来源可追溯的 CAD–图像配对数据。研究记录、数据、权重与逐对象结果保存在代码仓库外。
 
-当前主线：冻结 DINOv2 → 图像 token 投影 → 24 层逐层 image cross-attention 的 face-latent DDPM → 冻结 VAE → OCC 后处理。photo baseline / DPO 使用固定历史 HoLa SVR 后端，权重分别加载。
+灰模单图重建使用发布版 HoLa SVR 和两轮 DPO。冻结 DINOv2 的全局 CLS 投影到 256 维，与每个面的 768 维特征拼接，经过 24 层 Transformer 预测噪声。DDPM 采样后由发布版 VAE 解码，OCC 构造 STEP。
 
 ## 环境安装
 
@@ -30,50 +30,22 @@ python -m pip install --no-build-isolation -e '.[dev]'
 pre-commit install
 ```
 
-### 历史 SVR / photo / DPO 后端
+## 灰模 SVR 的数据与训练
 
-后端从固定 Git 提交 `c2660c00` 提取原网络，需要包含该提交的 Git 历史；浅克隆或单独的 wheel 不提供此后端。Pointnet2 是环境依赖，仓库中没有它的子模块或安装源码。需要构建时安装固定上游版本：
+DeepCAD v7 训练清单含 46,627 件 7–30 面 CAD。每件读取 `imgs.npz["svr_imgs"][0]` 和同一 rotation 0 的 GT latent 均值，随机复制并排列成 30 个 slot。偏好池有 42,037 对，每个 winner/loser 都是原版 SVR 采样后、去重前的 latent。训练中用固定 validation100 算 GT 去噪损失，下游在完整 validation 的 3,505 件上每图采样一次。复用历史评估协议（原版 VAE、`recover_v1`），发布模型、首轮 DPO、两轮 DPO 的原生合法 solid 分别为 2,724、3,093、3,131 件。
 
-```bash
-python -m pip install --no-build-isolation --no-deps 'git+https://github.com/erikwijmans/Pointnet2_PyTorch.git@b5ceb6d9ca0467ea34beb81023f96ee82228f626#subdirectory=pointnet2_ops_lib'
-python -c 'from pointnet2_ops.pointnet2_modules import PointnetSAModuleMSG'
-```
-
-历史源码仅将 Pointnet2 导入改为环境包路径，网络定义和参数键保留。DINOv2 本地 torch.hub 源码也必须可用，可用 `dino_repo` 指定。
-
-## 数据与训练
-
-数据路径通过 Hydra overrides / CLI 显式指定。固定 split 在 `src/preprocess/splits/`，按 CAD identity 划分。
-
-| 资产 | 接口 |
-|---|---|
-| 原始 B-Rep | `<raw_root>/<model_id>/data.npz` |
-| 灰模图 | `<condition_root>/<model_id>/imgs.npz` 的 `svr_imgs` |
-| 合成照片风格图 | 同目录 `real_photo.npz` 的 `flux`；历史文件名不表示实拍 |
-| latent cache | `<cache_root>/<model_id>_<rotation_id>/features.npy`；32D VAE 常见为 mean(32) + std(32) |
-| 边界 / UV 监督 | 按具体 VAE 配置准备对应 sidecar |
-
-图像、latent、face 顺序、相机与 cube24 旋转必须一致。单张 `flux[H,W,3]` 仅支持 identity。当前灰模入口关闭 overfit，训练和验证 photo ratio 均为 0：
+两个训练入口默认使用同一份偏好清单和 GT 缓存（`diffusion/preference_data/20261020T134930Z`），并从本地 torch.hub 读取 `dinov2_vitl14_reg` 源码。DINO 权重来自完整发布 SVR checkpoint。每轮用 8 卡、每卡 8、seed 42、FP32、Adam、lr 1e-5、梯度 norm 裁剪 1.0，训练 5,000 步。第二轮加载第一轮 policy，reference 始终固定为发布 SVR，并重新建立 Adam。
 
 ```bash
-python -m src.train --config-name train_diffusion_layerwise_svr \
-  dataset.raw_data_root="${RAW_DATA_ROOT:?}" \
-  dataset.cached_latent_root="${LATENT_CACHE_ROOT:?}" \
-  dataset.condition_data_root="${CONDITION_DATA_ROOT:?}" \
-  dataset.train_dataset=src/preprocess/splits/deduplicated_deepcad_training_7_30.txt \
-  dataset.val_dataset=src/preprocess/splits/deduplicated_deepcad_validation_7_30.txt \
-  dataset.test_dataset=src/preprocess/splits/deduplicated_deepcad_testing_7_30.txt \
-  model.autoencoder.checkpoint="${AE_CHECKPOINT:?}" \
-  trainer.devices=1 trainer.batch_size=4 trainer.seed=42
+svr_first="${IMG2BREP_RUNS_ROOT:-/mnt/d/hola_runs}/diffusion_preference_svr/$(date -u +%Y%m%dT%H%M%SZ)"
+python -m src.train --config-name train_diffusion_preference trainer.run_dir="$svr_first" &&
+python -m src.train --config-name train_diffusion_preference_continue \
+  "model.init_preference_checkpoint='$svr_first/weights/steps/step=00005000.ckpt'"
 ```
 
-| 入口 | 用途 |
-|---|---|
-| `train_diffusion_layerwise_real` | FLUX 合成图条件，训练和验证 photo ratio 均为 1 |
-| `train_diffusion_photo_baseline` | 历史 SVR 初始化的照片 DDPM，读取已核验冻结特征缓存 |
-| `train_diffusion_preference` / `train_diffusion_preference_photo` | SVR / photo DPO，需对应来源和偏好协议 |
-| `train_vae_shared_curve_uv` | 32D shared curve + UV，需对应 sidecar 与初始化来源 |
-| `train_vae_uv_intersection*` | UV intersection 实验，按各自架构快照使用 |
+训练数据和模型权重路径可在 Hydra 配置中覆盖。复用 2026-10-30 布局调整前的第一轮 checkpoint 做第二轮初始化时，先用 `python tools/migrate_checkpoint.py OLD.ckpt NEW.ckpt` 将数据溯源路径写到新文件。直接推理可读取归档原件。
+
+去噪主干见 [SVRDenoiser](src/models/diffusion/denoiser.py)，DPO 公式见 [diffusion_dpo_loss](src/models/diffusion/losses.py)。[PreferenceDiffusion.forward](src/models/diffusion/preference.py) 把独立 GT 的 epsilon MSE 与同图 winner/loser 的 DPO loss 相加（β=20，权重=1）。整理前的照片、逐层 cross-attention、拓扑与几何辅助实验保存在 Git 提交 `1a42dbca`。
 
 ### 当前保留的 VAE 代码入口
 
@@ -90,8 +62,6 @@ pcurve 输入使用 `native_pcurve_v4` sidecar；生成器是 [native_pcurve.py]
 
 2026-11-26 整理时，弃用的结构实验保存于 `archive/pr-consolidation-20261126/pr-<编号>` tag，对应 PR 已关闭归档。权重和评估数据保留；复现旧实验使用对应 tag 与 run 的 metadata，不用当前同名文件猜测旧结构。完整索引在 `/mnt/d/hola_research/pr_worktree_audit_20261126/README.md`。
 
-历史 `train_diffusion_white` / `train_diffusion_real` 的 `is_overfit=true`，后者验证 photo ratio 仍为 0，使用前核对配置；`baseline` 文件名也不自动代表旧网络。AE checkpoint 必须与 cache 同源。
-
 新运行默认写入 `${IMG2BREP_RUNS_ROOT:-/mnt/d/hola_runs}/<exp_name>/<UTC timestamp>/`。已有 `hola_runs`、`hola_research`、`hola_archive` 目录保留；新启动使用 `IMG2BREP_RUNS_ROOT`，原 `HOLA_RUNS_ROOT` 需更新。`trainer.output_dir` 是根目录，`trainer.run_dir` 是完整 run 路径。
 
 run 分设 `weights/`、`logs/`、`wandb/`、`raw_predictions/`、`visualizations/`、`metadata/`。用 `trainer.resume_from_checkpoint` 恢复优化器和步数；权重初始化创建新 run。新 W&B project 为 `img2brep`，旧 run 若继续使用原 project / ID，显式 override。
@@ -100,15 +70,16 @@ run 分设 `weights/`、`logs/`、`wandb/`、`raw_predictions/`、`visualization
 
 ## 单图推理
 
-此 CLI 对应当前逐层条件 `Diffusion`，输入为图片文件列表。手写模型设置需与训练配置核对：
+使用最终 policy 和同源发布 SVR（含冻结 DINO 与 VAE），传入一张灰模 RGB 图。按历史清单重放时以 CAD ID 命名输入图片，采样 seed 由基础 seed、文件 stem 和候选编号得到。
 
 ```bash
-python -m src.inference --diffusion-weights "${DIFFUSION_CHECKPOINT:?}" \
-  --autoencoder-weights "${AE_CHECKPOINT:?}" --condition single_img \
-  --input /path/to/image.png --num-samples 1 --output-dir /path/to/new_inference_run
+python -m src.inference \
+  --original-checkpoint /mnt/d/ckpt/HoLa/Diffusion_svr_sq30_1500k.ckpt \
+  --diffusion-weights '/mnt/d/hola_runs/diffusion_preference_continue/20261025T054547.727170Z/weights/steps/step=00005000.ckpt' \
+  --input /path/to/00000178.png --seed 42 --num-samples 1 --output-dir /path/to/new_output
 ```
 
-历史模型严格加载接口：`src.models.diffusion.legacy.load_legacy_svr` / `load_preference_svr`、`src.models.diffusion.photo_baseline.load_photo_svr`、`src.eval.photo_model_loading.load_photo_dpo`。photo DPO 的 reference 必须是对应 photo baseline。
+每个候选的解码数组写入 `network_pred/<id>_00/data.npz`，OCC 的 STEP 和诊断写入 `after_post/<id>_00/`。合法性以原生精度重读后的 solid 检查为准。
 
 ## 评估口径
 
@@ -137,8 +108,6 @@ python tools/filter_deepcad_v7_lists.py --data-root "${RAW_DATA_ROOT:?}" \
   --no-require-real-photo --dry-run
 ```
 
-`tools/prepare_photo_baseline.py` 的 `--checkpoint`、`--conditions`、`--source-run`、`--output` 同样显式指定，源 run 使用实际新位置。历史产物与哈希保持原样，路径迁移不代表旧生产任务可原地续跑。
-
 ## 结构与检查
 
 ```text
@@ -155,7 +124,7 @@ src/
 configs/  tests/  tools/
 ```
 
-规则见 [AGENTS.md](AGENTS.md)，代码经短期 PR 合入 `main`。GitHub Actions 执行布局、禁止数据／子模块、可达性、import 分层、Ruff 和无 OCC/CUDA 依赖的维护测试。模型、OCC、真实小批量与 GPU 测试在已验收的本机／服务器环境执行并记录命令；本轮没有注册自托管 runner 或部署任务。
+规则见 [AGENTS.md](AGENTS.md)，代码直接提交到 `main`。GitHub Actions 执行布局、禁止数据／子模块、可达性、import 分层、Ruff 和无 OCC/CUDA 依赖的维护测试。模型、OCC、真实小批量与 GPU 测试在已验收的本机／服务器环境执行并记录命令；本轮没有注册自托管 runner 或部署任务。
 
 ```bash
 pre-commit run --all-files

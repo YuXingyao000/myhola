@@ -7,7 +7,6 @@ model:
   name: PreferenceDiffusion
   stage: diffusion
   legacy_checkpoint: /mnt/d/ckpt/HoLa/Diffusion_svr_sq30_1500k.ckpt
-  legacy_source_cache: null
   dino_repo: null
   # 与 Diffusion-DPO 官方实现一致：logit = -beta/2 * (policy_gap-reference_gap)。
   beta_dpo: 20.0
@@ -17,9 +16,9 @@ condition: null
 
 dataset:
   name: src.datasets.preference.PreferenceDataset
-  pairs_manifest: ???
+  pairs_manifest: ${oc.env:IMG2BREP_RUNS_ROOT,/mnt/d/hola_runs}/diffusion/preference_data/20261020T134930Z/pairs.jsonl
   # 本轮生成器用原始 SVR 内置 VAE 重新编码的 run/gt_cache。
-  cached_latent_root: ???
+  cached_latent_root: ${oc.env:IMG2BREP_RUNS_ROOT,/mnt/d/hola_runs}/diffusion/preference_data/20261020T134930Z/gt_cache
   condition_data_root: /mnt/d/data/deepcad_v7_cond
   train_dataset: src/preprocess/splits/deduplicated_deepcad_training_7_30.txt
   val_dataset: src/preprocess/splits/deepcad_v7_validation100.txt
@@ -28,11 +27,11 @@ dataset:
 
 trainer:
   exp_name: diffusion_preference_svr
-  devices: 1
-  batch_size: 4
+  devices: 8
+  batch_size: 8
+  seed: 42
   learning_rate: 1.0e-5
-  # 研究预算必须显式填写；训练不会沿用一个任意的正式步数。
-  max_steps: ???
+  max_steps: 5000
   precision: 32-true
   num_threads: 4
   num_workers: 4

@@ -35,11 +35,13 @@ def source_hashes() -> dict[str, str]:
         *REPO_ROOT.glob("src/preference/*.py"),
         REPO_ROOT / "src/models/diffusion/legacy.py",
         REPO_ROOT / "src/models/diffusion/image_loading.py",
-        REPO_ROOT / "src/datasets/photo.py",
-        REPO_ROOT / "src/models/diffusion/photo_baseline.py",
-        REPO_ROOT / "src/models/diffusion/preference.py",
-        *REPO_ROOT.glob("src/models/diffusion/preference_geometry.py"),
+        REPO_ROOT / "src/models/diffusion/denoiser.py",
+        *REPO_ROOT.glob("src/models/vae/**/*.py"),
+        REPO_ROOT / "src/models/blocks.py",
+        REPO_ROOT / "src/datasets/brep.py",
         REPO_ROOT / "src/eval/preference.py",
+        REPO_ROOT / "src/eval/step_metrics.py",
+        REPO_ROOT / "src/common/step_io.py",
         *REPO_ROOT.glob("src/postprocess/**/*.py"),
         REPO_ROOT / "src/common/io.py",
         REPO_ROOT / "src/common/occ_utils.py",
@@ -99,7 +101,6 @@ def _record_runtime_revision(run: Path, config: dict, previous: dict, current: d
 def prepare_run(config: dict, run: Path, resume: bool,
                 accept_scheduling_update: bool = False) -> dict:
     from OCC import VERSION as occ_version
-    from src.preference.source import source_protocol
 
     splits = {name: read_ids(config[f"{name}_list"]) for name in ("validation", "train")}
     if set(splits["validation"]) & set(splits["train"]):
@@ -134,11 +135,6 @@ def prepare_run(config: dict, run: Path, resume: bool,
         "sampling": "original DDPM1000 / FP32 / batch=1 / svr_imgs[0]",
         "gt_cache": "original embedded AE / FP32 / mean32+std32 / rotation0",
     }
-    source = source_protocol(config)
-    if source:
-        protocol.update(source)
-        protocol["version"] = "photo_preference_generation_v1"
-        protocol["sampling"] = "original DDPM1000 / FP32 / batch=1 / real_photo.npz[flux]"
     protocol["fingerprint"] = fingerprint(protocol)
     path = run / "metadata/protocol.json"
     if resume:

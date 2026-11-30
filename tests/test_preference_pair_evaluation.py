@@ -40,9 +40,9 @@ def test_pair_cannot_reuse_original_baseline_or_a_different_control():
         config = {**fixture.protocol['config'],
                   'baseline_preference_checkpoint': str(fixture.root / 'old.ckpt')}
         pair = compare.build_protocol(config, fixture.identities)
-        assert pair['version'] == 'svr_dpo_geometry_pair_validation_v1'
-        assert pair['method_labels']['baseline'] == 'DPO control'
-        assert 'src/models/diffusion/preference_geometry.py' in pair['source_sha256']
+        assert pair['version'] == 'svr_two_policies_fixed_validation_v1'
+        assert pair['method_labels']['baseline'] == 'Reference DPO policy'
+        assert 'src/models/diffusion/denoiser.py' in pair['source_sha256']
         with pytest.raises(ValueError, match='version'):
             compare.validate_reuse_protocol(pair)
         source = deepcopy(pair)

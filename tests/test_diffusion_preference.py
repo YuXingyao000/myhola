@@ -16,7 +16,9 @@ from omegaconf import OmegaConf
 from torch import nn
 
 from src.datasets.preference import PreferenceDataset, preference_data_provenance
-from src.models.diffusion.preference import PreferenceDiffusion, diffusion_dpo_loss
+from src.models.diffusion.preference import PreferenceDiffusion
+from src.models.diffusion.denoiser import SVRDenoiser
+from src.models.diffusion.losses import diffusion_dpo_loss
 
 
 class TinyDino(nn.Module):
@@ -28,15 +30,20 @@ class TinyDino(nn.Module):
         return self.projection(images.mean((2, 3)))
 
 
+class TinyDenoiser(SVRDenoiser):
+    def __init__(self):
+        nn.Module.__init__(self)
+        self.p_embed = nn.Linear(32, 6)
+        self.time_embed = nn.Sequential(nn.Linear(8, 8))
+        self.img_fc = nn.Sequential(nn.Linear(8, 2), nn.Dropout(0.7))
+        self.net1 = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.7), nn.ReLU())
+        self.fc_out = nn.Linear(8, 32)
+
+
 def tiny_legacy():
     model = nn.Module()
-    model.dim_total = 8
     model.img_model = TinyDino()
-    model.p_embed = nn.Linear(32, 6)
-    model.time_embed = nn.Linear(8, 8)
-    model.img_fc = nn.Sequential(nn.Linear(8, 2), nn.Dropout(0.7))
-    model.net1 = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.7), nn.ReLU())
-    model.fc_out = nn.Linear(8, 32)
+    model.policy = TinyDenoiser()
     model.noise_scheduler = DDPMScheduler(
         num_train_timesteps=1000, beta_schedule="squaredcos_cap_v2", clip_sample=False,
     )
@@ -109,6 +116,17 @@ class PreferenceLossTests(unittest.TestCase):
         for key, value in model.reference.state_dict().items():
             torch.testing.assert_close(value, frozen[key], rtol=0, atol=0)
         self.assertEqual(set(model(batch, v_test=True)), {"ddpm_loss", "total_loss"})
+
+    def test_second_stage_requires_first_policy(self):
+        from src.train import UnifiedTrainer
+
+        with tempfile.TemporaryDirectory() as directory:
+            configs = Path(__file__).resolve().parents[1] / "configs"
+            with initialize_config_dir(config_dir=str(configs), version_base="1.3"):
+                cfg = compose("train_diffusion_preference_continue", overrides=[f"trainer.run_dir={directory}"])
+            with patch("src.datasets.preference.preference_data_provenance", return_value={}):
+                with self.assertRaisesRegex(ValueError, "requires model.init_preference_checkpoint"):
+                    UnifiedTrainer(cfg)
 
     def test_unified_checkpoint_resume_uses_saved_architecture_not_initial_weights(self):
         from src.train import UnifiedTrainer

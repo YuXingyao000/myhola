@@ -87,7 +87,6 @@ layers = [
 ignore_imports = [
     "src.postprocess.construct_brep -> src.eval.metrics.validity",
     "src.preprocess.extract_brep_from_step_half_structure -> src.postprocess.utils",
-    "src.datasets.photo_preference -> src.preference.source",
     "src.datasets.preference -> src.models.diffusion.image_loading",
     "src.datasets.brep -> src.models.diffusion.image_loading",
 ]

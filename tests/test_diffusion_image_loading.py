@@ -1,4 +1,4 @@
-"""CPU 回归：首视图读取、显式回退，以及完整 dataset 输出和 RNG 等价。"""
+"""CPU 回归：首视图读取、显式回退。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import zipfile
 
 import numpy as np
 import pytest
-import torch
 
 from src.models.diffusion import image_loading
 
@@ -90,79 +89,3 @@ def test_corrupt_input_is_not_silently_retried(tmp_path, monkeypatch, corruption
     monkeypatch.setattr(image_loading.np, "load", reject_retry)
     with pytest.raises((ValueError, zipfile.BadZipFile)):
         image_loading.load_image_view(path, "svr_imgs", 0, read_single_view=True)
-
-
-@pytest.fixture
-def dataset_config(tmp_path):
-    # 人工 fixture：没有读取训练之外的真实 evaluation 数据。
-    generator = np.random.default_rng(43)
-    split = tmp_path / "training.txt"
-    split.write_text("one\ntwo\n")
-    for model_id, num_faces in (("one", 3), ("two", 5)):
-        image_dir = tmp_path / "conditions" / model_id
-        image_dir.mkdir(parents=True)
-        shape = (24, 17, 19, 3)
-        np.savez_compressed(
-            image_dir / "imgs.npz",
-            svr_imgs=generator.integers(0, 256, shape, dtype=np.uint8),
-        )
-        np.savez_compressed(
-            image_dir / "real_photo.npz", flux=generator.integers(0, 256, shape, dtype=np.uint8)
-        )
-        for rotation_id in range(24):
-            cache_dir = tmp_path / "cache" / f"{model_id}_{rotation_id}"
-            cache_dir.mkdir(parents=True)
-            np.save(cache_dir / "features.npy", generator.standard_normal((num_faces, 64)).astype(np.float32))
-    return dict(
-        epoch_scale_factor=2, cached_latent_root=str(tmp_path / "cache"), raw_data_root=None,
-        load_topology=False, train_dataset=str(split), val_dataset="NOT_READ", test_dataset="NOT_READ",
-        padding="random", max_faces=7, is_aug=False, cached_condition=False, real_photo_ratio=0.0,
-        condition_name="single_img", condition_data_root=str(tmp_path / "conditions"), is_overfit=False,
-    )
-
-
-def read_batch(dataset):
-    np.random.seed(149)
-    torch.manual_seed(149)
-    batch = dataset.collate_fn([dataset[index] for index in (0, 1, 2)])
-    return batch, np.random.get_state(), torch.random.get_rng_state()
-
-
-def assert_same_batch(actual, expected, *, include_original):
-    assert actual.keys() == expected.keys()
-    for key in actual:
-        if key == "conditions":
-            expected_keys = expected[key].keys() if include_original else expected[key].keys() - {"ori_imgs"}
-            assert actual[key].keys() == expected_keys
-            for condition_key, tensor in actual[key].items():
-                assert torch.equal(tensor, expected[key][condition_key]), condition_key
-        elif isinstance(actual[key], torch.Tensor):
-            assert torch.equal(actual[key], expected[key]), key
-        else:
-            assert actual[key] == expected[key], key
-
-
-@pytest.mark.parametrize("condition_name", ["single_img"])
-@pytest.mark.parametrize("padding", ["random", "zero"])
-@pytest.mark.parametrize("is_aug", [False, True])
-@pytest.mark.parametrize("real_photo_ratio", [0.0, 0.5])
-def test_dataset_options_preserve_images_latents_padding_and_rng(
-    dataset_config, condition_name, padding, is_aug, real_photo_ratio,
-):
-    from src.datasets.brep import Diffusion_dataset
-
-    config = dict(dataset_config, condition_name=condition_name, padding=padding,
-                  is_aug=is_aug, real_photo_ratio=real_photo_ratio)
-    original = Diffusion_dataset("training", config)
-    expected, numpy_state, torch_state = read_batch(original)
-    assert "ori_imgs" in expected["conditions"]  # 缺省配置保持旧接口。
-    for read_single_view, include_original in ((True, True), (False, False), (True, False)):
-        dataset = Diffusion_dataset("training", dict(
-            config, read_single_image_view=read_single_view, return_original_images=include_original,
-        ))
-        actual, actual_numpy_state, actual_torch_state = read_batch(dataset)
-        assert_same_batch(actual, expected, include_original=include_original)
-        assert actual_numpy_state[0] == numpy_state[0]
-        np.testing.assert_array_equal(actual_numpy_state[1], numpy_state[1])
-        assert actual_numpy_state[2:] == numpy_state[2:]
-        assert torch.equal(actual_torch_state, torch_state)

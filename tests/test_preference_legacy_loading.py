@@ -18,13 +18,17 @@ class TinyNativeSVR(nn.Module):
 
     def __init__(self):
         super().__init__()
-        for name in ("p_embed", "time_embed", "net1", "fc_out", "img_fc", "img_model", "ae_model"):
-            setattr(self, name, nn.Linear(2, 2))
+        self.policy = nn.Module()
+        for name in ("p_embed", "time_embed", "net1", "fc_out", "img_fc"):
+            setattr(self.policy, name, nn.Linear(2, 2))
+        self.img_model = nn.Linear(2, 2)
+        self.ae_model = nn.Linear(2, 2)
 
     def inference(self, value):
-        latent = self.p_embed(value) + self.time_embed(value)
-        condition = self.img_fc(self.img_model(value))
-        return self.fc_out(self.net1(latent + condition))
+        policy = self.policy
+        latent = policy.p_embed(value) + policy.time_embed(value)
+        condition = policy.img_fc(self.img_model(value))
+        return policy.fc_out(policy.net1(latent + condition))
 
 
 class PreferenceLegacyLoadingTests(unittest.TestCase):
@@ -36,10 +40,7 @@ class PreferenceLegacyLoadingTests(unittest.TestCase):
         self.original_path.write_bytes(b"original checkpoint fixture")
         self.original = TinyNativeSVR().eval()
         self.config = {"name": "Diffusion_condition", "beta_schedule": "squaredcos_cap_v2"}
-        policy = {
-            key: value.clone() for key, value in self.original.state_dict().items()
-            if key.split(".")[0] not in {"img_model", "ae_model"}
-        }
+        policy = self.original.policy.state_dict()
         self.checkpoint = {
             "hyper_parameters": {
                 "model": {"name": "PreferenceDiffusion", "legacy_model_config": self.config},
@@ -63,7 +64,7 @@ class PreferenceLegacyLoadingTests(unittest.TestCase):
             self.loaded_original, {"model_config": deepcopy(self.config), "native_inference_preserved": True},
         )) as loader:
             result = load_preference_svr(self.original_path, self.preference_path)
-        loader.assert_called_once_with(self.original_path, "cpu", source_cache=None, dino_repo=None)
+        loader.assert_called_once_with(self.original_path, "cpu", dino_repo=None)
         return result
 
     def test_reference_policy_matches_original_native_output_exactly(self):

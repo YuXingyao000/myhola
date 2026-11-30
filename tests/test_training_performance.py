@@ -93,20 +93,10 @@ def test_legacy_step_metric_remains_available(tiny_module, monkeypatch):
     assert "train/loss_epoch" not in calls and "train/loss_step_local" not in calls
 
 
-@pytest.mark.parametrize("enabled,sanity,rank,batch_idx,expected", [
-    (False, False, 0, 0, False), (True, True, 0, 0, False),
-    (True, False, 1, 0, False), (True, False, 0, 1, False),
-    (True, False, 0, 0, True),
-])
-def test_diffusion_sampling_is_opt_in_and_skips_sanity(tiny_module, monkeypatch, enabled, sanity, rank, batch_idx, expected):
-    tiny_module.cfg.trainer.diffusion_validation_inference = enabled
-    tiny_module._trainer = SimpleNamespace(global_rank=rank, sanity_checking=sanity)
-    calls = []
+def test_diffusion_validation_computes_denoising_loss(tiny_module, monkeypatch):
     monkeypatch.setattr(tiny_module, "log", lambda *args, **kwargs: None)
-    monkeypatch.setattr(tiny_module, "_diffusion_viz", lambda batch: calls.append(batch))
     batch = default_collate([_TinyDataset(None, None)[0]])
-    assert tiny_module.validation_step(batch, batch_idx).item() == 1.0
-    assert bool(calls) is expected
+    assert tiny_module.validation_step(batch, 0).item() == 1.0
 
 
 @pytest.mark.parametrize("method", ["train_dataloader", "val_dataloader"])

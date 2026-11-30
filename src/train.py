@@ -13,7 +13,7 @@ Usage Examples
         dataset.raw_data_root=/path/to/data
 
     # Diffusion with single-image condition (Stage 2)
-    python -m src.train --config-name train_diffusion_white \
+    python -m src.train --config-name train_diffusion_preference \
         trainer.devices=8
 
 """
@@ -25,7 +25,7 @@ import logging
 import os
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import hydra
 import torch
@@ -189,34 +189,7 @@ class UnifiedTrainer(pl.LightningModule):
     def __init__(self, cfg: DictConfig):
         super().__init__()
         self.cfg = cfg
-        if cfg.model.name == "PhotoBaselineDiffusion":
-            from src.datasets.photo import photo_cache_provenance
-            provenance = photo_cache_provenance(cfg.dataset)
-            expected = cfg.dataset.get("provenance")
-            if expected is not None and dict(expected) != provenance:
-                raise ValueError("Photo cache changed after prepare_run")
-            OmegaConf.update(cfg.dataset, "provenance", provenance, force_add=True)
-        if cfg.model.name == "AdaLNZeroPhotoDiffusion":
-            from src.datasets.photo import photo_gt_data_provenance
-            provenance = photo_gt_data_provenance(cfg.dataset)
-            expected = cfg.dataset.get("provenance")
-            if expected is not None and dict(expected) != provenance:
-                raise ValueError("Photo GT data changed after prepare_run")
-            OmegaConf.update(cfg.dataset, "provenance", provenance, force_add=True)
-        if cfg.model.name == "ControlNetPhotoDiffusion":
-            from src.datasets.photo import photo_gt_image_provenance
-            provenance = photo_gt_image_provenance(cfg.dataset)
-            expected = cfg.dataset.get("provenance")
-            if expected is not None and dict(expected) != provenance:
-                raise ValueError("Online photo GT data changed after prepare_run")
-            OmegaConf.update(cfg.dataset, "provenance", provenance, force_add=True)
-        if cfg.model.name == "ControlNetPreferenceDiffusion":
-            from src.datasets.photo_preference import photo_preference_image_provenance
-            provenance = photo_preference_image_provenance(cfg.dataset)
-            if cfg.dataset.get("provenance") is not None and dict(cfg.dataset.provenance) != provenance:
-                raise ValueError("Online preference data changed after prepare_run")
-            OmegaConf.update(cfg.dataset, "provenance", provenance, force_add=True)
-        if cfg.model.name in {"PreferenceDiffusion", "AdaLNPreferenceDiffusion"}:
+        if cfg.model.name == "PreferenceDiffusion":
             from src.datasets.preference import preference_data_provenance
             provenance = preference_data_provenance(cfg.dataset)
             expected = cfg.dataset.get("provenance")
@@ -317,107 +290,38 @@ class UnifiedTrainer(pl.LightningModule):
                     "A fresh frozen-encoder UV run needs model.init_uv_decoder_checkpoint "
                     "or a strict model.checkpoint; refusing to freeze a random encoder."
                 )
-        if cfg.model.name in {"PreferenceDiffusion", "AdaLNPreferenceDiffusion"}:
+        if cfg.model.name == "PreferenceDiffusion":
             from src.common.io import sha256_file
-            from src.models.diffusion.preference_geometry import geometry_settings
-
-            photo_source = model_cfg.get("model_source") == "photo"
-            full_checkpoint = model_cfg.get("checkpoint") if cfg.model.name == "AdaLNPreferenceDiffusion" else None
-            restore_path = resume if has_resume else full_checkpoint
-            if cfg.model.name == "AdaLNPreferenceDiffusion":
-                if not restore_path and not model_cfg.get("init_preference_checkpoint"):
-                    raise ValueError("AdaLN requires explicit DPO initialization, a full checkpoint, or resume")
-                if not has_resume and full_checkpoint and model_cfg.get("init_preference_checkpoint"):
-                    raise ValueError("Choose full AdaLN checkpoint or original DPO initialization")
-            if photo_source != (cfg.dataset.provenance.get("protocol_version") == "photo_preference_generation_v1"):
-                raise ValueError("Preference model and dataset photo/grey sources must agree")
+            if (not has_resume and "init_preference_checkpoint" in model_cfg.keys()
+                    and not model_cfg.get("init_preference_checkpoint")):
+                raise ValueError("The second DPO stage requires model.init_preference_checkpoint from the first stage.")
             if cfg.trainer.init_from_checkpoint:
                 raise ValueError("Use model.init_preference_checkpoint for a new DPO run, or resume_from_checkpoint.")
-            geometry = geometry_settings(model_cfg.get("geometry"))
-            if geometry["enabled"] != bool((cfg.dataset.get("geometry") or {}).get("enabled", False)):
-                raise ValueError("Model and dataset geometry supervision switches must agree")
-            if geometry["enabled"] and str(cfg.trainer.precision) not in {"32", "32-true"}:
-                raise ValueError("The fixed geometry experiment requires FP32 training")
             if cfg.eval.enabled or cfg.trainer.evaluate or cfg.trainer.diffusion_validation_inference:
                 raise ValueError("Preference training exposes sample_latents(); STEP evaluation requires the explicit original VAE pipeline.")
-            if restore_path:
-                saved = torch.load(str(restore_path), map_location="cpu", mmap=True, weights_only=False)
+            if has_resume:
+                saved = torch.load(str(resume), map_location="cpu", mmap=True, weights_only=False)
                 if dict(cfg.dataset.provenance) != saved["hyper_parameters"]["dataset"]["provenance"]:
                     raise ValueError("Cannot resume preference training with a changed pair pool/protocol.")
                 saved_model_cfg = saved["hyper_parameters"]["model"]
-                if photo_source and any(model_cfg.get(key) != saved_model_cfg.get(key) for key in (
-                        "model_source", "photo_global_step", "beta_dpo", "preference_weight")):
-                    raise ValueError("Cannot resume photo DPO with changed source or objective")
-                if geometry != geometry_settings(saved_model_cfg.get("geometry")):
-                    raise ValueError("Cannot resume preference training with changed geometry settings")
+                if (saved_model_cfg.get("geometry") or {}).get("enabled") or saved_model_cfg.get("model_source") == "photo":
+                    raise ValueError("Expected a grey SVR DPO checkpoint without auxiliary geometry loss")
+                if any(model_cfg[key] != saved_model_cfg[key] for key in ("beta_dpo", "preference_weight")):
+                    raise ValueError("Cannot resume with a different DPO objective")
                 OmegaConf.update(
                     model_cfg, "legacy_model_config", saved_model_cfg["legacy_model_config"], force_add=True,
                 )
-                if cfg.model.name == "AdaLNPreferenceDiffusion":
-                    from src.models.diffusion.adaln_preference import check_adaln_checkpoint
-                    check_adaln_checkpoint(model_cfg, saved)
                 if "preference_initialization" in saved_model_cfg:
                     OmegaConf.update(cfg.model, "preference_initialization",
                                      saved_model_cfg["preference_initialization"], force_add=True)
-            elif sha256_file(Path(model_cfg.photo_checkpoint if photo_source else model_cfg.legacy_checkpoint)) != cfg.dataset.provenance.source_checkpoint_sha256:
-                raise ValueError("Initial SVR checkpoint differs from the preference generation checkpoint.")
-            if photo_source and not restore_path:
-                if (sha256_file(Path(model_cfg.legacy_checkpoint)) != cfg.dataset.provenance.original_checkpoint_sha256 or
-                        model_cfg.photo_global_step != cfg.dataset.provenance.photo_global_step):
-                    raise ValueError("Photo DPO original DINO/AE or selected baseline step differs from generation")
-            OmegaConf.update(model_cfg, "restoring_checkpoint", bool(restore_path), force_add=True)
-            OmegaConf.update(model_cfg, "resuming_training", bool(has_resume), force_add=True)
-        if cfg.model.name == "PhotoBaselineDiffusion":
-            from src.common.io import sha256_file
-            if cfg.trainer.init_from_checkpoint:
-                raise ValueError("Photo baseline uses strict legacy initialization or full resume")
-            if cfg.eval.enabled or cfg.trainer.evaluate or cfg.trainer.diffusion_validation_inference:
-                raise ValueError("Use sample_latents and the explicit original AE for downstream evaluation")
-            if has_resume:
-                saved = torch.load(str(resume), map_location="cpu", mmap=True, weights_only=False)
-                if saved["hyper_parameters"]["model"]["name"] != "PhotoBaselineDiffusion":
-                    raise ValueError("Expected a PhotoBaselineDiffusion checkpoint")
-                if dict(cfg.dataset.provenance) != saved["hyper_parameters"]["dataset"]["provenance"]:
-                    raise ValueError("Cannot resume with a changed photo cache")
-                OmegaConf.update(model_cfg, "legacy_model_config",
-                                 saved["hyper_parameters"]["model"]["legacy_model_config"], force_add=True)
             elif sha256_file(Path(model_cfg.legacy_checkpoint)) != cfg.dataset.provenance.source_checkpoint_sha256:
-                raise ValueError("Photo features/latents and initial weights have different sources")
+                raise ValueError("Initial SVR checkpoint differs from the preference generation checkpoint.")
             OmegaConf.update(model_cfg, "restoring_checkpoint", bool(has_resume), force_add=True)
-        if cfg.model.name == "SpatialPhotoDiffusion":
-            from src.models.diffusion.spatial_model import prepare_spatial_model_config
-            prepare_spatial_model_config(cfg, model_cfg, str(resume) if has_resume else None)
-        if cfg.model.name == "AdaLNZeroPhotoDiffusion":
-            from src.models.diffusion.adaln_zero_photo import prepare_adaln_zero_model_config
-            prepare_adaln_zero_model_config(cfg, model_cfg, str(resume) if has_resume else None)
-        if cfg.model.name == "ControlNetPhotoDiffusion":
-            from src.models.diffusion.controlnet_photo import prepare_controlnet_model_config
-            prepare_controlnet_model_config(cfg, model_cfg, str(resume) if has_resume else None)
-        if cfg.model.name == "ControlNetPreferenceDiffusion":
-            from src.models.diffusion.controlnet_preference import prepare_controlnet_preference_config
-            prepare_controlnet_preference_config(cfg, model_cfg, str(resume) if has_resume else None)
         self.model = build_model(model_cfg, cfg.condition)
-        if cfg.model.name == "ControlNetPreferenceDiffusion":
-            self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
-        if cfg.model.name == "ControlNetPhotoDiffusion":
-            OmegaConf.update(cfg.model, "backbone_config", self.model.backbone_config, force_add=True)
-            OmegaConf.update(cfg.model, "initialization", self.model.initialization, force_add=True)
-            self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
-        if cfg.model.name == "AdaLNZeroPhotoDiffusion":
-            OmegaConf.update(cfg.model, "legacy_model_config", self.model.legacy_model_config, force_add=True)
-            if not model_cfg.restoring_checkpoint:
-                OmegaConf.update(cfg.model, "initialization", self.model.initialization, force_add=True)
-            self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
-        if cfg.model.name == "SpatialPhotoDiffusion":
-            OmegaConf.update(cfg.model, "legacy_model_config", self.model.legacy_model_config, force_add=True)
-            self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
-        if cfg.model.name == "PhotoBaselineDiffusion":
-            OmegaConf.update(cfg.model, "legacy_model_config", self.model.legacy_model_config, force_add=True)
-            self.save_hyperparameters(OmegaConf.to_container(cfg, resolve=True))
-        if cfg.model.name in {"PreferenceDiffusion", "AdaLNPreferenceDiffusion"}:
+        if cfg.model.name == "PreferenceDiffusion":
             # 恢复只依赖自身 checkpoint 的架构/权重，不重新读取旧 SVR 权重。
             OmegaConf.update(cfg.model, "legacy_model_config", self.model.legacy_model_config, force_add=True)
-            if model_cfg.get("init_preference_checkpoint") and not has_resume and not model_cfg.get("checkpoint"):
+            if not has_resume and model_cfg.get("init_preference_checkpoint"):
                 initialization = self.model.initialize_preference_weights(
                     model_cfg.init_preference_checkpoint, dict(cfg.dataset.provenance))
                 OmegaConf.update(cfg.model, "preference_initialization", initialization, force_add=True)
@@ -429,9 +333,6 @@ class UnifiedTrainer(pl.LightningModule):
         self.dataset_cls = _load_dataset_class(cfg)
         logger.info("Dataset class: %s", self.dataset_cls.__name__)
 
-        # --- Visualization state ---
-        self.viz: Dict[str, Any] = {}
-
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         if checkpoint.get("initialization_only"):
             raise ValueError(
@@ -441,21 +342,6 @@ class UnifiedTrainer(pl.LightningModule):
             # Strict tensor loading cannot detect same-shape changes to heads,
             # dropout, or other saved architecture semantics.
             self.model.validate_complete_checkpoint(checkpoint)
-        if self.cfg.model.name == "AdaLNZeroPhotoDiffusion":
-            from src.models.diffusion.adaln_zero_photo import check_complete_checkpoint
-            check_complete_checkpoint(self.cfg.model, checkpoint)
-            if dict(self.cfg.dataset.provenance) != checkpoint["hyper_parameters"]["dataset"]["provenance"]:
-                raise ValueError("Cannot resume AdaLN-Zero with changed GT data/provenance")
-        if self.cfg.model.name == "ControlNetPhotoDiffusion":
-            from src.models.diffusion.controlnet_photo import check_controlnet_checkpoint
-            check_controlnet_checkpoint(self.cfg.model, checkpoint)
-            if dict(self.cfg.dataset.provenance) != checkpoint["hyper_parameters"]["dataset"]["provenance"]:
-                raise ValueError("Cannot resume ControlNet with changed photo GT data/provenance")
-        if self.cfg.model.name == "ControlNetPreferenceDiffusion":
-            from src.models.diffusion.controlnet_preference import check_complete_checkpoint
-            check_complete_checkpoint(self.cfg.model, checkpoint)
-            if dict(self.cfg.dataset.provenance) != checkpoint["hyper_parameters"]["dataset"]["provenance"]:
-                raise ValueError("Cannot resume ControlNet DPO with changed pair/GT/image provenance")
 
     def _init_model_from_checkpoint(self):
         """Load model weights without restoring optimizer/trainer state."""
@@ -477,7 +363,7 @@ class UnifiedTrainer(pl.LightningModule):
             else:
                 model_state[key] = value
 
-        # 新 diffusion 架构禁止静默遗漏 cross-attention 参数。
+        # DPO checkpoints include every policy, reference and DINO tensor.
         missing, unexpected = self.model.load_state_dict(model_state, strict=self.stage == "diffusion")
         logger.info(
             "Initialized model from %s (missing=%d, unexpected=%d)",
@@ -693,57 +579,28 @@ class UnifiedTrainer(pl.LightningModule):
             sync_dist=True, batch_size=len(batch["v_prefix"]),
         )
 
-        # Quick inference visualization on first batch (diffusion only)
-        if (
-            batch_idx == 0
-            and self.global_rank == 0
-            and self.stage == "diffusion"
-            and self.cfg.trainer.get("diffusion_validation_inference", False)
-            and not self.trainer.sanity_checking
-        ):
-            self._diffusion_viz(batch)
-
         return total_loss
 
     # ------------------------------------------------------------------
     # Test
     # ------------------------------------------------------------------
 
-    def test_step(self, batch: Dict[str, Any], batch_idx: int) -> Optional[torch.Tensor]:
+    def test_step(self, batch: Dict[str, Any], batch_idx: int) -> torch.Tensor | None:
         """Run full inference and save predictions to NPZ."""
         output_dir = predictions_directory(self.cfg, self.log_root)
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        # The DPO pipeline exports through src.inference or the paired evaluator.
+        # VAE test loss describes the same posterior-mean reconstruction we save.
+        loss_dict, recon_data = self.model(batch, v_test=True)
         total_loss = None
-        loss_dict = {}
-        recon_data = None
-        if self.stage == "vae":
-            # Report the loss of the exact deterministic posterior-mean
-            # reconstruction being exported, rather than a separate random
-            # posterior sample controlled by the validation-only setting.
-            loss_dict, recon_data = self.model(batch, v_test=True)
-        elif "cached_latent_stats" in batch:
-            loss_dict = self._forward_step(batch, is_training=False)
         if loss_dict:
             total_loss = loss_dict["total_loss"]
             self.log(
-                "test/loss", total_loss,
-                prog_bar=True, logger=True,
-                on_step=False, on_epoch=True,
-                sync_dist=True, batch_size=len(batch["v_prefix"]),
+                "test/loss", total_loss, prog_bar=True, logger=True,
+                on_step=False, on_epoch=True, sync_dist=True, batch_size=len(batch["v_prefix"]),
             )
-
-        # Run model inference for generation
-        if self.stage == "vae":
-            self._save_vae_predictions(batch, recon_data, loss_dict, output_dir)
-
-        elif self.stage == "diffusion":
-            num_items = len(batch.get("v_prefix", [None]))
-            results = self.model.inference(
-                num_items, self.device, v_data=batch,
-            )
-            self._save_diffusion_predictions(batch, results, output_dir)
-
+        self._save_vae_predictions(batch, recon_data, loss_dict, output_dir)
         return total_loss
 
     # ------------------------------------------------------------------
@@ -781,21 +638,6 @@ class UnifiedTrainer(pl.LightningModule):
     # Visualization & I/O helpers
     # ------------------------------------------------------------------
 
-    def _diffusion_viz(self, batch: Dict[str, Any]):
-        """Quick generation visualization during validation (rank 0 only)."""
-        try:
-            results = self.model.inference(1, self.device, v_data=batch)
-            if results and "pred_face" in results[0]:
-                pred_faces = results[0]["pred_face"]
-                import trimesh
-                pc = trimesh.PointCloud(pred_faces.reshape(-1, 3))
-                out_path = self.log_root / "visualizations" / f"epoch{self.current_epoch:05d}_val_viz.ply"
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                pc.export(str(out_path))
-                logger.info("Saved validation viz to %s", out_path)
-        except Exception as e:
-            logger.warning("Diffusion viz failed (non-critical): %s", e)
-
     def _save_vae_predictions(
         self,
         batch: Dict[str, Any],
@@ -806,16 +648,6 @@ class UnifiedTrainer(pl.LightningModule):
         """Save VAE reconstruction predictions to NPZ."""
         prefixes = batch["v_prefix"]
         save_item_predictions(prefixes, vae_prediction_items(prefixes, recon_data, loss_dict), output_dir)
-
-    def _save_diffusion_predictions(
-        self,
-        batch: Dict[str, Any],
-        results: list,
-        output_dir: Path,
-    ):
-        """Save diffusion generation predictions to NPZ."""
-        save_item_predictions(batch["v_prefix"], results, output_dir)
-
 
 # ---------------------------------------------------------------------------
 # Main Entry Point
@@ -862,26 +694,11 @@ def main(cfg: DictConfig):
     if evaluating:
         OmegaConf.update(cfg, "eval.output_dir", str(predictions_directory(cfg, Path(log_dir))))
         logger.info("Raw predictions will be saved to %s", cfg.eval.output_dir)
-    if cfg.model.name in {"PreferenceDiffusion", "AdaLNPreferenceDiffusion", "AdaLNZeroPreferenceDiffusion"}:
+    if cfg.model.name == "PreferenceDiffusion":
         from src.datasets.preference import preference_data_provenance
         OmegaConf.update(
             cfg.dataset, "provenance", preference_data_provenance(cfg.dataset), force_add=True,
         )
-    if cfg.model.name == "PhotoBaselineDiffusion":
-        from src.datasets.photo import photo_cache_provenance
-        OmegaConf.update(cfg.dataset, "provenance", photo_cache_provenance(cfg.dataset), force_add=True)
-    if cfg.model.name == "AdaLNZeroPhotoDiffusion":
-        from src.datasets.photo import photo_gt_data_provenance
-        OmegaConf.update(cfg.dataset, "provenance", photo_gt_data_provenance(cfg.dataset), force_add=True)
-    if cfg.model.name == "ControlNetPhotoDiffusion":
-        from src.datasets.photo import photo_gt_image_provenance
-        OmegaConf.update(cfg.dataset, "provenance", photo_gt_image_provenance(cfg.dataset), force_add=True)
-    if cfg.model.name == "ControlNetPreferenceDiffusion":
-        from src.datasets.photo_preference import photo_preference_image_provenance
-        OmegaConf.update(cfg.dataset, "provenance", photo_preference_image_provenance(cfg.dataset), force_add=True)
-    if cfg.model.name == "SpatialPhotoDiffusion":
-        from src.datasets.spatial_photo import spatial_data_provenance
-        OmegaConf.update(cfg.dataset, "provenance", spatial_data_provenance(cfg.dataset), force_add=True)
     run_record = prepare_run(cfg, Path(log_dir))
 
     # --- Logger ---

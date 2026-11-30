@@ -1,177 +1,64 @@
-"""旧 HoLa 单图 checkpoint 的严格加载与保留完整 latent 的采样接口。
+"""Strict checkpoint loading, original GT encoding and single-view DDPM sampling."""
 
-网络和原生 inference 来自固定 Git 源码。构造期间隔离历史包名，返回前
-恢复当前进程的 src/shared 模块；不替换当前 diffusion 或修改旧解码行为。
-历史 AE 的几何去重不缩减 pred_face 数组；映射显式保留，不修补原生输出。
-"""
-
-from __future__ import annotations
-
-from contextlib import contextmanager
-import hashlib
-import importlib
-import io
 from pathlib import Path
-import subprocess
-import sys
-import tarfile
-import tempfile
 from typing import Sequence
 
 from diffusers import DDPMScheduler
 import numpy as np
 from omegaconf import OmegaConf
 import torch
+from torch import nn
+
+from src.common.io import sha256_file
+from src.datasets.brep import denormalize_coord1112
+from src.models.vae.legacy import AutoEncoder_light
+from .denoiser import SVRDenoiser, projection
 
 
-SOURCE_COMMIT = "c2660c00c6a9c8f9f82bd5b9f4d3c774fa38d361"
-SOURCE_IMPORT_VERSION = "installed-pointnet2-v1"
-SOURCE_FILES = (
-    "src/__init__.py",
-    "src/brepnet/__init__.py",
-    "src/brepnet/diffusion_model.py",
-    "src/brepnet/model.py",
-    "src/brepnet/dataset.py",
-    "shared/__init__.py",
-    "shared/common_utils.py",
-)
+class SingleViewSVR(nn.Module):
+    """Published checkpoint layout at the load boundary, native DPO policy in memory."""
+
+    def __init__(self, config: dict, dino_root: Path, with_autoencoder: bool):
+        super().__init__()
+        self.policy = SVRDenoiser()
+        self.img_model = torch.hub.load(
+            str(dino_root), "dinov2_vitl14_reg", source="local", pretrained=False,
+        ).requires_grad_(False)
+        if with_autoencoder:
+            self.ae_model = AutoEncoder_light(config).requires_grad_(False)
+            # The full published checkpoint also registers two unused heads.
+            self.classifier = projection(32, 32, 1)
+            self.camera_embedding = nn.Sequential(
+                nn.Embedding(8, 256), nn.Linear(256, 256), nn.LayerNorm(256),
+                nn.SiLU(), nn.Linear(256, 256),
+            )
 
 
-def _archive_sources(repo_root: Path, archive_root: str | Path | None) -> tuple[Path, dict]:
-    """提取固定的必要源码，不 checkout 工作区；校验复用目录里的每个文件。"""
-    payload = subprocess.check_output(
-        ["git", "archive", SOURCE_COMMIT, *SOURCE_FILES], cwd=repo_root,
+def _construct_svr(config: dict, dino_repo: str | Path | None, with_autoencoder: bool):
+    root = Path(dino_repo) if dino_repo else Path(torch.hub.get_dir()) / "facebookresearch_dinov2_main"
+    with torch.device("meta"):
+        model = SingleViewSVR(config, root, with_autoencoder)
+    model.noise_scheduler = DDPMScheduler(
+        num_train_timesteps=1000, beta_schedule=config["beta_schedule"],
+        beta_start=config["beta_start"], beta_end=config["beta_end"], variance_type=config["variance_type"],
+        prediction_type=config["diffusion_type"], clip_sample=False,
     )
-    cache = Path(archive_root).resolve() if archive_root else Path(tempfile.mkdtemp(prefix="img2brep-svr-legacy-"))
-    root = cache / SOURCE_IMPORT_VERSION
-    root.mkdir(parents=True, exist_ok=True)
-    hashes = {}
-    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
-        for member in archive:
-            if member.isdir():
-                continue
-            if member.name not in SOURCE_FILES or not member.isfile():
-                raise ValueError(f"Unexpected historical archive member: {member.name}")
-            content = archive.extractfile(member).read()
-            # The historical network uses a repository-qualified environment import.
-            # Only its import path changes; model definitions and state keys stay intact.
-            if member.name == "src/brepnet/diffusion_model.py":
-                content = content.replace(
-                    b"from thirdparty.Pointnet2_PyTorch.pointnet2_ops_lib.pointnet2_ops.pointnet2_modules import",
-                    b"from pointnet2_ops.pointnet2_modules import",
-                )
-            digest = hashlib.sha256(content).hexdigest()
-            target = root / member.name
-            if target.exists():
-                if target.is_symlink() or target.read_bytes() != content:
-                    raise ValueError(f"Historical source cache differs from fixed commit: {target}")
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open("xb") as stream:
-                    stream.write(content)
-            hashes[member.name] = digest
-    if set(hashes) != set(SOURCE_FILES):
-        raise ValueError("Historical source archive is incomplete.")
-    return root, hashes
+    return model, {"dino_repository": str(root), "model_config": config}
 
 
-def _historical_package(name: str) -> bool:
-    return name in {"src", "shared"} or name.startswith(("src.", "shared."))
-
-
-@contextmanager
-def _isolated_sources(source_root: Path, repo_root: Path):
-    """旧代码的绝对 import 只在此启动期上下文生效；不支持并发调用。"""
-    saved_modules = {name: module for name, module in sys.modules.items() if _historical_package(name)}
-    saved_path = list(sys.path)
-    saved_repr = torch.Tensor.__repr__
-    try:
-        for name in saved_modules:
-            del sys.modules[name]
-        sys.path[:0] = [str(source_root), str(repo_root)]
-        importlib.invalidate_caches()
-        yield
-    finally:
-        for name in list(sys.modules):
-            if _historical_package(name):
-                del sys.modules[name]
-        sys.modules.update(saved_modules)
-        sys.path[:] = saved_path
-        # 历史 src.common.common_utils 在 import 时修改了 Tensor repr。
-        torch.Tensor.__repr__ = saved_repr
-        importlib.invalidate_caches()
-
-
-def _construct_legacy(
-    config: dict,
-    source_cache: str | Path | None,
-    dino_repo: str | Path | None,
-) -> tuple[torch.nn.Module, dict]:
-    repo_root = Path(__file__).resolve().parents[3]
-    source_root, source_hashes = _archive_sources(repo_root, source_cache)
-    dino_root = Path(dino_repo).resolve() if dino_repo else Path(torch.hub.get_dir()) / "facebookresearch_dinov2_main"
-    if not (dino_root / "hubconf.py").is_file():
-        raise FileNotFoundError(f"A local DINOv2 source repository is required: {dino_root}")
-    original_hub_load = torch.hub.load
-
-    def load_local_dino(repository, model_name, *args, **kwargs):
-        if repository != "facebookresearch/dinov2" or model_name != "dinov2_vitl14_reg" or args or kwargs:
-            raise ValueError("Unexpected torch.hub request in historical constructor.")
-        return original_hub_load(str(dino_root), model_name, source="local", pretrained=False)
-
-    with _isolated_sources(source_root, repo_root):
-        module = importlib.import_module("src.brepnet.diffusion_model")
-        try:
-            torch.hub.load = load_local_dino
-            # 完整模型约 2.7 GB；避免先随机初始化再加载一份相同大小的权重。
-            with torch.device("meta"):
-                model = module.Diffusion_condition(config)
-        finally:
-            torch.hub.load = original_hub_load
-    model.noise_scheduler = DDPMScheduler.from_config(model.noise_scheduler.config)
-    return model, {
-        "source_commit": SOURCE_COMMIT, "source_archive": str(source_root),
-        "source_import_version": SOURCE_IMPORT_VERSION,
-        "source_sha256": source_hashes, "dino_repository": str(dino_root),
-    }
-
-
-def build_legacy_svr(
-    config: dict,
-    device: str | torch.device = "cpu",
-    *,
-    source_cache: str | Path | None = None,
-    dino_repo: str | Path | None = None,
-    with_autoencoder: bool = False,
-) -> tuple[torch.nn.Module, dict]:
-    """仅构造恢复 checkpoint 所需的结构；返回权重未初始化，必须严格加载。
-
-    无需原始 diffusion checkpoint。训练恢复通常省略 AE，但保留同构 DINO，
-    随后用完整训练 state_dict 恢复 policy、reference 与冻结图像编码器。
-    """
-    config = dict(config)
-    config["autoencoder_weights"] = None
-    model, provenance = _construct_legacy(config, source_cache, dino_repo)
-    if not with_autoencoder:
-        del model.ae_model
-    model.to_empty(device=device).eval()
-    provenance.update(model_config=config, weights_initialized=False, with_autoencoder=with_autoencoder)
-    return model, provenance
+def build_legacy_svr(config: dict, *, dino_repo: str | Path | None = None):
+    """Build only policy and DINO when restoring a complete training checkpoint."""
+    model, provenance = _construct_svr(config, dino_repo, with_autoencoder=False)
+    return model.to_empty(device="cpu").eval(), provenance
 
 
 def load_legacy_svr(
     checkpoint: str | Path,
     device: str | torch.device = "cpu",
     *,
-    source_cache: str | Path | None = None,
     dino_repo: str | Path | None = None,
 ) -> tuple[torch.nn.Module, dict]:
-    """严格加载完整旧 SVR；DINO、AE 权重只来自此 checkpoint。
-
-    ``diffuse(x, t, condition)`` 可用于训练；本函数不冻结去噪器和 img_fc。
-    原生 ``extract_condition`` 的输入是 imgs [B,1,3,224,224]。
-    仅在进程启动时加载；历史 import 和 torch.hub 替换不是线程安全的。
-    """
+    """Load the published denoiser, DINO and original DeepCAD VAE from one file."""
     checkpoint_path = Path(checkpoint).expanduser().resolve()
     checkpoint = torch.load(checkpoint_path, map_location="cpu", mmap=True, weights_only=False)
     hparams = checkpoint["hyper_parameters"]
@@ -198,7 +85,9 @@ def load_legacy_svr(
     added_is_aug = "is_aug" not in config
     if added_is_aug:
         config["is_aug"] = hparams["dataset"]["is_aug"]
-    model, source_provenance = _construct_legacy(config, source_cache, dino_repo)
+    model, source_provenance = _construct_svr(config, dino_repo, with_autoencoder=True)
+    policy_keys = model.policy.state_dict().keys()
+    weights = {(f"policy.{key}" if key in policy_keys else key): value for key, value in weights.items()}
     result = model.load_state_dict(weights, strict=True, assign=True)
     if any(tensor.is_meta for tensor in (*model.parameters(), *model.buffers())):
         raise RuntimeError("Historical model still contains unmaterialized meta tensors.")
@@ -208,8 +97,8 @@ def load_legacy_svr(
         "checkpoint_bytes": checkpoint_path.stat().st_size,
         "global_step": checkpoint["global_step"], "epoch": checkpoint["epoch"],
         **source_provenance,
-        "model_class": "src.brepnet.diffusion_model.Diffusion_condition",
-        "autoencoder_class": "src.brepnet.model.AutoEncoder_1119_light",
+        "model_class": "src.models.diffusion.legacy.SingleViewSVR",
+        "autoencoder_class": "src.models.vae.legacy.AutoEncoder_light",
         "original_autoencoder_path": original_ae_path,
         "autoencoder_weight_source": "model.ae_model.* in the complete diffusion checkpoint",
         "dino_model": "dinov2_vitl14_reg",
@@ -226,7 +115,7 @@ def load_legacy_svr(
             "steps": len(model.noise_scheduler.timesteps),
             "prediction_type": model.noise_scheduler.config.prediction_type,
         },
-        "input_shapes": {"conditions.imgs": "[B,1,3,224,224]", "conditions.img_id": "[B,1]"},
+        "input_shapes": {"images": "[B,3,224,224]"},
     }
     return model, provenance
 
@@ -236,21 +125,18 @@ def load_preference_svr(
     preference_checkpoint: str | Path,
     device: str | torch.device = "cpu",
     *,
-    source_cache: str | Path | None = None,
     dino_repo: str | Path | None = None,
 ) -> tuple[torch.nn.Module, dict]:
     """严格把 DPO policy 装回原生 SVR，保留原 AE、DINO 与完整采样行为。
 
-    reference、冻结 DINO 及可选训练几何 decoder 必须逐 tensor 等于原 checkpoint；只替换实际
+    reference 和冻结 DINO 必须逐 tensor 等于原 checkpoint；只替换实际
     训练的五个模块。所有合同先检查，再更新权重，不宽松加载或重建新 VAE。
     """
-    from src.common.io import sha256_file
-    from src.models.diffusion.preference_geometry import geometry_settings
 
     original_path = Path(original_checkpoint).expanduser().resolve()
     preference_path = Path(preference_checkpoint).expanduser().resolve()
     model, provenance = load_legacy_svr(
-        original_path, "cpu", source_cache=source_cache, dino_repo=dino_repo,
+        original_path, "cpu", dino_repo=dino_repo,
     )
     checkpoint = torch.load(preference_path, map_location="cpu", mmap=True, weights_only=False)
     hparams = checkpoint["hyper_parameters"]
@@ -264,20 +150,15 @@ def load_preference_svr(
     if hparams["dataset"]["provenance"]["source_checkpoint_sha256"] != original_hash:
         raise ValueError("DPO source checkpoint hash differs from the original SVR checkpoint.")
 
-    module_names = ("p_embed", "time_embed", "net1", "fc_out", "img_fc")
-    original_policy = {
-        f"{name}.{key}": value
-        for name in module_names for key, value in getattr(model, name).state_dict().items()
-    }
+    original_policy = model.policy.state_dict()
     original_dino = model.img_model.state_dict()
     expected = {
         **{f"model.policy.{key}": value for key, value in original_policy.items()},
         **{f"model.reference.{key}": value for key, value in original_policy.items()},
         **{f"model.image_encoder.{key}": value for key, value in original_dino.items()},
     }
-    geometry = geometry_settings(hparams["model"].get("geometry"))
-    if geometry["enabled"]:
-        expected.update({f"model.geometry_decoder.{key}": value for key, value in model.ae_model.state_dict().items()})
+    if (hparams["model"].get("geometry") or {}).get("enabled") or hparams["model"].get("model_source") == "photo":
+        raise ValueError("Expected a grey SVR DPO policy without auxiliary geometry loss.")
     weights = checkpoint["state_dict"]
     missing, unexpected = set(expected) - set(weights), set(weights) - set(expected)
     if missing or unexpected:
@@ -287,13 +168,12 @@ def load_preference_svr(
         if value.shape != original.shape or value.dtype != original.dtype:
             raise ValueError(f"DPO tensor shape/dtype differs from the original SVR: {key}")
         if not key.startswith("model.policy.") and not torch.equal(value, original):
-            raise ValueError(f"Frozen DPO reference/DINO/decoder differs from the original SVR: {key}")
+            raise ValueError(f"Frozen DPO reference/DINO differs from the original SVR: {key}")
 
     # 仅替换 policy；原生模型中的其他模块和 scheduler 均保持原 checkpoint。
-    for name in module_names:
-        prefix = f"model.policy.{name}."
-        state = {key[len(prefix):]: value for key, value in weights.items() if key.startswith(prefix)}
-        getattr(model, name).load_state_dict(state, strict=True, assign=True)
+    model.policy.load_state_dict(
+        {key: weights[f"model.policy.{key}"] for key in original_policy}, strict=True, assign=True,
+    )
     model.to(device).eval()
     provenance["checkpoint_sha256"] = original_hash
     provenance["preference"] = {
@@ -301,12 +181,11 @@ def load_preference_svr(
         "global_step": checkpoint["global_step"], "epoch": checkpoint["epoch"],
         "source_checkpoint_sha256": original_hash,
         "strict_load": True, "model_config_equal": True,
-        "policy_modules": list(module_names), "policy_tensor_count": len(original_policy),
+        "policy_modules": list(model.policy._modules), "policy_tensor_count": len(original_policy),
         "reference_equal_original": True, "reference_tensor_count": len(original_policy),
         "dino_equal_original": True, "dino_tensor_count": len(original_dino),
         "autoencoder_weight_source": "unchanged original complete SVR checkpoint",
-        "training_geometry_enabled": geometry["enabled"],
-        "geometry_decoder_equal_original": True if geometry["enabled"] else None,
+        "training_geometry_enabled": False,
     }
     return model, provenance
 
@@ -332,13 +211,13 @@ def encode_original_gt(model: torch.nn.Module, gt_npz: str | Path) -> np.ndarray
         "edge_points": edges,
         "edge_face_connectivity": connectivity,
         "attn_mask": torch.zeros((len(faces), len(faces)), dtype=torch.bool, device=device),
-        "num_face_record": torch.tensor([len(faces)], dtype=torch.long, device=device),
+        "face_counts": torch.tensor([len(faces)], dtype=torch.long, device=device),
     }
     with torch.autocast(device_type=device.type, enabled=False):
         encoded = autoencoder.encode(batch, True)["face_features"]
         # 原 sample() 即使 use_mean 也抽噪声；直接保留同一 posterior 公式，
         # 避免 GT 缓存写入消耗候选采样的随机状态。
-        posterior = autoencoder.gaussian_proj(encoded).reshape(-1, autoencoder.df, 2)
+        posterior = autoencoder.gaussian_proj(encoded).reshape(-1, autoencoder.face_feature_dim, 2)
         mean = posterior[:, :, 0]
         std = torch.exp(0.5 * posterior[:, :, 1])
         statistics = torch.cat((mean, std), dim=1)
@@ -382,8 +261,9 @@ def decode_candidate(model: torch.nn.Module, latent: torch.Tensor) -> dict:
     finally:
         for handle in handles:
             handle.remove()
-    denormalize = model.ae_model.decode.__func__.__globals__["denormalize_coord1112"]
-    surface = denormalize(decoded["local"], decoded["bbox"])
+    # Keep the raw on-disk schema used for the original 3,505 comparisons.
+    raw["face_features"] = raw.pop("face_latents")
+    surface = denormalize_coord1112(decoded["local"], decoded["bbox"])
     # 原 AE 的去重距离同时含 XYZ 和 normal 六通道，严格保留其语义。
     geometry_distance = torch.sqrt(
         ((surface[:, None] - surface[None, :]) ** 2).sum(dim=-1),
@@ -431,15 +311,10 @@ def sample_candidates(
             torch.random.default_generator.manual_seed(int(seed))
             if device.type == "cuda":
                 torch.cuda.default_generators[device.index].manual_seed(int(seed))
-            latent = torch.randn((1, model.num_max_faces, model.dim_input)).to(device)
-            condition = model.extract_condition({
-                "conditions": {
-                    "imgs": image.to(device)[None, None],
-                    "img_id": torch.zeros((1, 1), dtype=torch.long, device=device),
-                },
-            })
+            latent = torch.randn((1, 30, 32)).to(device)
+            condition = model.policy.image_condition(model.img_model(image.to(device)[None]))
             for timestep in model.noise_scheduler.timesteps:
-                prediction = model.diffuse(latent, timestep.reshape(-1).to(device), condition)
+                prediction = model.policy(latent, timestep.reshape(-1).to(device), condition)
                 latent = model.noise_scheduler.step(prediction, timestep, latent).prev_sample
             result = decode_candidate(model, latent[0])
             result["seed"] = int(seed)

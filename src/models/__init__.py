@@ -55,29 +55,8 @@ _MODEL_LOADERS: Dict[str, Any] = {
     "AutoEncoder_light_exp": _lazy_import(
         "src.models.vae", "AutoEncoder_light_exp"
     ),
-    "Diffusion": _lazy_import(
-        "src.models.diffusion.model", "Diffusion"
-    ),
     "PreferenceDiffusion": _lazy_import(
         "src.models.diffusion.preference", "PreferenceDiffusion"
-    ),
-    "AdaLNPreferenceDiffusion": _lazy_import(
-        "src.models.diffusion.adaln_preference", "AdaLNPreferenceDiffusion"
-    ),
-    "AdaLNZeroPhotoDiffusion": _lazy_import(
-        "src.models.diffusion.adaln_zero_photo", "AdaLNZeroPhotoDiffusion"
-    ),
-    "ControlNetPhotoDiffusion": _lazy_import(
-        "src.models.diffusion.controlnet_photo", "ControlNetPhotoDiffusion"
-    ),
-    "ControlNetPreferenceDiffusion": _lazy_import(
-        "src.models.diffusion.controlnet_preference", "ControlNetPreferenceDiffusion"
-    ),
-    "PhotoBaselineDiffusion": _lazy_import(
-        "src.models.diffusion.photo_baseline", "PhotoBaselineDiffusion"
-    ),
-    "SpatialPhotoDiffusion": _lazy_import(
-        "src.models.diffusion.spatial_model", "SpatialPhotoDiffusion"
     ),
 }
 
@@ -87,7 +66,6 @@ _MODEL_LOADERS: Dict[str, Any] = {
 
 def build_model(model_cfg, condition_cfg=None) -> Any:
     model_cfg = OmegaConf.to_container(model_cfg, resolve=True)
-    condition_cfg = OmegaConf.to_container(condition_cfg, resolve=True) if condition_cfg is not None else None
     name = model_cfg["name"]
 
     if name not in _MODEL_LOADERS:
@@ -98,8 +76,6 @@ def build_model(model_cfg, condition_cfg=None) -> Any:
 
     model_cls = _MODEL_LOADERS[name]()
     logger.info("Building model '%s'", name)
-    if name == "Diffusion":
-        return model_cls(model_cfg, condition_cfg)
     return model_cls(model_cfg)
 
 # ---------------------------------------------------------------------------

@@ -279,22 +279,18 @@ def _gpu_worker(config: dict, method: str, gpu: int, identities: list[str]) -> N
         os.dup2(log.fileno(), 2)
         import numpy as np
         import torch
-        from torchvision import transforms
         from src.preference.generate import candidate_seed
-        from src.models.diffusion.image_loading import load_image_view
+        from src.models.diffusion.image_loading import load_image_view, svr_image_transform
         from src.models.diffusion.legacy import sample_candidates
 
         torch.set_num_threads(2)
         torch.set_float32_matmul_precision("highest")
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-        options = {"device": "cuda:0", "source_cache": run / "metadata" / f"source-gpu{gpu}"}
+        options = {"device": "cuda:0"}
         model, provenance = load_comparison_model(config, method, **options)
         atomic_json(run / "metadata" / f"{method}-gpu{gpu}.json", provenance)
-        transform = transforms.Compose([
-            transforms.ToPILImage(), transforms.Resize((224, 224)), transforms.ToTensor(),
-            transforms.Normalize((.485, .456, .406), (.229, .224, .225)),
-        ])
+        transform = svr_image_transform()
         for image_id in identities:
             directory = run / "raw_predictions" / method / image_id
             record_path = directory / "inference.json"
@@ -475,10 +471,13 @@ def build_protocol(config: dict, identities: list[str]) -> dict:
     """
     repo = Path(__file__).resolve().parents[2]
     sources = [Path(__file__), repo / "src/models/diffusion/legacy.py",
-               repo / "src/models/diffusion/image_loading.py",
+               repo / "src/models/diffusion/image_loading.py", repo / "src/models/diffusion/denoiser.py",
+               repo / "src/datasets/brep.py", repo / "src/models/blocks.py",
+               *sorted((repo / "src/models/vae").rglob("*.py")),
                repo / "src/preference/generate.py",
                repo / "src/eval/preference.py", repo / "src/eval/preference_report.py",
-               repo / "src/eval/metrics/validity.py",
+               repo / "src/eval/metrics/validity.py", repo / "src/eval/step_metrics.py",
+               repo / "src/common/step_io.py",
                repo / "src/common/occ_utils.py", repo / "src/common/common_utils.py",
                repo / "src/common/io.py", *sorted((repo / "src/postprocess").rglob("*.py"))]
     protocol = {
@@ -492,14 +491,12 @@ def build_protocol(config: dict, identities: list[str]) -> dict:
     }
     if config.get("baseline_preference_checkpoint"):
         # A distinct version prevents treating the continued policy as original SVR.
-        protocol["version"] = "svr_dpo_geometry_pair_validation_v1"
+        protocol["version"] = "svr_two_policies_fixed_validation_v1"
         protocol["checkpoint_sha256"]["baseline_preference_checkpoint"] = sha256_file(
             Path(config["baseline_preference_checkpoint"]))
-        protocol["method_labels"] = {"baseline": "DPO control", "dpo_5000": "DPO + geometry"}
-        protocol["method_labels_zh"] = {"baseline": "继续 DPO", "dpo_5000": "DPO + 几何项"}
-        protocol["comparison"] = "DPO + geometry minus continued DPO; both old DPO5000 + 5000 additional steps"
-        path = repo / "src/models/diffusion/preference_geometry.py"
-        protocol["source_sha256"][str(path.relative_to(repo))] = sha256_file(path)
+        protocol["method_labels"] = {"baseline": "Reference DPO policy", "dpo_5000": "Compared DPO policy"}
+        protocol["method_labels_zh"] = {"baseline": "对照 DPO", "dpo_5000": "比较 DPO"}
+        protocol["comparison"] = "compared DPO minus reference DPO, fixed checkpoint per method"
     protocol["fingerprint"] = fingerprint(protocol)
     return protocol
 
