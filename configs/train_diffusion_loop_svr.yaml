@@ -1,0 +1,12 @@
+# Repeat layers 7–18 three times in the policy; the published reference uses one pass.
+defaults:
+  - train_diffusion_preference_continue
+  - _self_
+
+model:
+  middle_block_passes: 3
+
+trainer:
+  exp_name: diffusion_loop48_svr
+  devices: 4
+  accumulate_grad_batches: 2

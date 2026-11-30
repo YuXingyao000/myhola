@@ -51,6 +51,24 @@ def tiny_legacy():
 
 
 class PreferenceLossTests(unittest.TestCase):
+    def test_middle_block_reuses_the_same_layers_in_training_and_inference(self):
+        layer = nn.TransformerEncoderLayer(8, 2, 16, batch_first=True, dropout=0)
+        policy = TinyDenoiser()
+        policy.net1 = nn.TransformerEncoder(layer, 24, norm=nn.LayerNorm(8), enable_nested_tensor=False)
+        policy.middle_block_passes = 3
+        order = []
+        for i, block in enumerate(policy.net1.layers):
+            block.register_forward_hook(lambda m, x, y, index=i: order.append(index))
+        policy.net1.norm.register_forward_hook(lambda *_: order.append("norm"))
+        for training in (True, False):
+            policy.train(training)
+            order.clear()
+            out = policy(torch.randn(1, 30, 32), torch.tensor([500]), torch.randn(1, 1, 2))
+            self.assertEqual(order, list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24)) + ["norm"])
+            if training:
+                out.square().mean().backward()
+                self.assertTrue(all(p.grad is not None for p in policy.net1.parameters()))
+
     def test_sampling_uses_separate_cpu_initial_and_step_generators(self):
         with patch("src.models.diffusion.legacy.load_legacy_svr", side_effect=lambda *a, **kw: tiny_legacy()):
             model = PreferenceDiffusion({"legacy_checkpoint": "unused", "beta_dpo": 20, "preference_weight": 1}).eval()

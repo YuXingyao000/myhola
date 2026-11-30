@@ -171,6 +171,7 @@ def load_preference_svr(
             raise ValueError(f"Frozen DPO reference/DINO differs from the original SVR: {key}")
 
     # 仅替换 policy；原生模型中的其他模块和 scheduler 均保持原 checkpoint。
+    model.policy.middle_block_passes = hparams["model"].get("middle_block_passes", 1)
     model.policy.load_state_dict(
         {key: weights[f"model.policy.{key}"] for key in original_policy}, strict=True, assign=True,
     )
@@ -181,6 +182,7 @@ def load_preference_svr(
         "global_step": checkpoint["global_step"], "epoch": checkpoint["epoch"],
         "source_checkpoint_sha256": original_hash,
         "strict_load": True, "model_config_equal": True,
+        "middle_block_passes": model.policy.middle_block_passes,
         "policy_modules": list(model.policy._modules), "policy_tensor_count": len(original_policy),
         "reference_equal_original": True, "reference_tensor_count": len(original_policy),
         "dino_equal_original": True, "dino_tensor_count": len(original_dino),
@@ -287,6 +289,7 @@ def sample_candidates(
     model: torch.nn.Module,
     images: torch.Tensor,
     seeds: Sequence[int],
+    *, steps: int = 1000,
 ) -> list[dict]:
     """逐候选采样，保持旧版 batch=1 的 RNG 与浮点语义。
 
@@ -300,8 +303,8 @@ def sample_candidates(
         raise ValueError("Each image must have one candidate seed.")
     if model.training:
         raise ValueError("Candidate generation requires model.eval().")
-    if len(model.noise_scheduler.timesteps) != 1000:
-        raise ValueError("Candidate generation requires the native 1000-step DDPM schedule.")
+    if len(model.noise_scheduler.timesteps) != steps:
+        model.noise_scheduler.set_timesteps(steps)
     device = next(model.parameters()).device
     cuda_devices = [device.index] if device.type == "cuda" else []
     results = []

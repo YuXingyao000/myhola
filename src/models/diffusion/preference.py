@@ -40,6 +40,7 @@ class PreferenceDiffusion(nn.Module):
         self.image_encoder = legacy.img_model.requires_grad_(False).eval()
         self.policy = legacy.policy.requires_grad_(True)
         self.reference = deepcopy(self.policy).requires_grad_(False).eval()
+        self.policy.middle_block_passes = cfg.get("middle_block_passes", 1)
         self.beta = float(cfg["beta_dpo"])
         self.preference_weight = float(cfg["preference_weight"])
         if self.beta <= 0 or self.preference_weight < 0:

@@ -16,6 +16,8 @@ def projection(input_dim: int, hidden_dim: int, output_dim: int) -> nn.Sequentia
 class SVRDenoiser(nn.Module):
     """Predict epsilon for 30 face slots using one shared DINOv2 CLS vector."""
 
+    middle_block_passes = 1
+
     def __init__(self):
         super().__init__()
         # Preserve the registration order used by the DPO Adam checkpoints.
@@ -36,4 +38,15 @@ class SVRDenoiser(nn.Module):
         time = self.time_embed(sincos_embedding(timestep, self.time_embed[0].in_features))[:, None]
         face = self.p_embed(noisy_latent)  # [B,30,768]
         tokens = torch.cat((face, condition.expand(-1, face.shape[1], -1)), dim=-1)
-        return self.fc_out(self.net1(tokens + time))
+        tokens = tokens + time
+        if self.middle_block_passes == 1:
+            return self.fc_out(self.net1(tokens))
+        layers = self.net1.layers
+        for i in range(6):
+            tokens = layers[i](tokens)
+        for _ in range(self.middle_block_passes):
+            for i in range(6, 18):
+                tokens = layers[i](tokens)
+        for i in range(18, 24):
+            tokens = layers[i](tokens)
+        return self.fc_out(self.net1.norm(tokens))

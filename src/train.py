@@ -306,6 +306,8 @@ class UnifiedTrainer(pl.LightningModule):
                 saved_model_cfg = saved["hyper_parameters"]["model"]
                 if (saved_model_cfg.get("geometry") or {}).get("enabled") or saved_model_cfg.get("model_source") == "photo":
                     raise ValueError("Expected a grey SVR DPO checkpoint without auxiliary geometry loss")
+                if model_cfg.get("middle_block_passes", 1) != saved_model_cfg.get("middle_block_passes", 1):
+                    raise ValueError("Cannot resume DPO with different middle block passes")
                 if any(model_cfg[key] != saved_model_cfg[key] for key in ("beta_dpo", "preference_weight")):
                     raise ValueError("Cannot resume with a different DPO objective")
                 OmegaConf.update(
