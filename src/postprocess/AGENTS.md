@@ -75,6 +75,7 @@ occ_topology
 - **保留两处不同的自然边界修复。** `replace_periodic_face_edges` 在拟合后替换相似的共享 TopoDS edge；`create_trimmed_face_from_wire` 在既有条件下用拟合面的完整自然 wire 构面。它们都受周期性、边数和自然 wire 等条件控制，不能在“整理代码”中静默关闭。
 - 周期接缝可以在一个自然环中出现两次有向使用；wire 数量变化不能单独判为孔丢失。普通面的缺边／开环检查仍需保留。
 - **split-face 与 seam（2026-11-07）。** 周期曲面上两个各自绕周期方向一圈的闭合环（圆柱侧面的两端）必须由 seam 边连成一个 wire 才能成面。`ShapeFix_Face` 默认的 `FixSplitFace` 会在 `Perform()` 里先把这种面拆成两张，随后显式的 `FixMissingSeam()` 无事可做；历史代码因此把一端边界丢掉。`create_trimmed_face_from_wire(..., split_face=False)` 关闭拆面，让 `FixMissingSeam` 补 seam，诊断记 `seam_added`；此时环数 2→1 是完整边界，不按 `wire_count_decreased_during_face_fix` 拒绝。默认 `split_face=True` 保持历史行为，`recover_v2` 的两条 seam 路径用 `False`。失败机制与 169 件重放见 [失败阶段记录](/mnt/d/hola_research/postprocess_failure_stages_20261105/README.md)。
+- `recover_v5` 在 v4 的六条 `split_face=False` 路径中核对补缝后的实际边界。对于 wire 数减少的周期面，排除接缝边与退化边，仅按 OCC 共享顶点重新组环；所有边界都闭合且数量与输入相同，才能接受这次合并。真实圆柱回归用例覆盖孔完全落在接缝一侧、孔跨接缝和额外边界丢失。v4 及更早策略使用其历史判定。
 - `complete` 构造路径会复制 OCC 对象以隔离逐面修复，再进行缝合。共享输入边 ID 不保证中途所有 TopoDS 对象身份相同；最终需要核对几何、边界与 solid 合法性。
 - 后续若研究拟合后的连续优化，应显式说明如何传递优化后的曲线、曲面、UV／pcurve及自然修复接口。不能只因“保留优化曲线”就关闭修复，也不能把间隙下降直接写成可组环／可裁剪的保证。OCC API 变化须在现有环境验证实际调用链。
 

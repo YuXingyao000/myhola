@@ -8,19 +8,27 @@ from unittest.mock import patch
 
 import numpy as np
 from OCC.Core.BRep import BRep_Tool
+from OCC.Core.BRepAdaptor import BRepAdaptor_Surface
+from OCC.Core.BRepAlgoAPI import BRepAlgoAPI_Cut
 from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeWire
-from OCC.Core.BRepPrimAPI import BRepPrimAPI_MakeBox
-from OCC.Core.Geom import Geom_Plane
+from OCC.Core.BRepClass import BRepClass_FaceClassifier
+from OCC.Core.BRepLib import breplib
+from OCC.Core.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+from OCC.Core.Geom import Geom_CylindricalSurface, Geom_Plane
+from OCC.Core.Geom2d import Geom2d_Circle
+from OCC.Core.GeomAbs import GeomAbs_Cylinder
 from OCC.Core.Interface import Interface_Static
 from OCC.Core.ShapeFix import ShapeFix_ShapeTolerance
-from OCC.Core.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_WIRE
+from OCC.Core.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_OUT, TopAbs_WIRE
 from OCC.Core.TopoDS import topods
-from OCC.Core.gp import gp_Pln, gp_Pnt, gp_Dir
+from OCC.Core.gp import gp_Ax2, gp_Ax2d, gp_Ax3, gp_Circ, gp_Dir, gp_Dir2d, gp_Pln, gp_Pnt, gp_Pnt2d
 
 from src.common.occ_utils import get_primitives
 from src.postprocess import construct_brep as post
 from src.postprocess.occ_fit import create_surface
-from src.postprocess.occ_topology import copy_occ_shapes, create_trimmed_face_from_wire, get_edge_length
+from src.postprocess.occ_topology import (
+    copy_occ_shapes, create_trimmed_face_from_wire, create_wire_from_unordered_edges, explore_edges, get_edge_length,
+)
 
 
 class PostPolicyTests(unittest.TestCase):
@@ -197,6 +205,61 @@ class PostPolicyTests(unittest.TestCase):
         self.assertTrue(seam["boundary_complete"])
         occurrences = sum(len(get_primitives(wire, TopAbs_EDGE)) for wire in get_primitives(face, TopAbs_WIRE))
         self.assertGreaterEqual(occurrences, len(edges) + 2)
+
+    def test_drilled_cylinder_retains_holes_on_and_off_the_seam(self):
+        # Angle zero puts a hole across the seam. Its two arcs then belong
+        # to the same OCC wire as the rims, even though the hole is intact.
+        for angles, final_wires in [((np.pi,), 2), ((0,), 1),
+                                    ((np.pi / 2, np.pi), 3), ((0, np.pi), 2)]:
+            with self.subTest(angles=angles):
+                solid = BRepPrimAPI_MakeCylinder(1., 1.).Shape()
+                for a in angles:
+                    axis = gp_Ax2(gp_Pnt(0, 0, .5), gp_Dir(np.cos(a), np.sin(a), 0))
+                    drill = BRepPrimAPI_MakeCylinder(axis, .15, 2.).Shape()
+                    solid = BRepAlgoAPI_Cut(solid, drill).Shape()
+                for item in get_primitives(solid, TopAbs_FACE):
+                    wall = topods.Face(item)
+                    surface = BRepAdaptor_Surface(wall)
+                    if surface.GetType() == GeomAbs_Cylinder and surface.Cylinder().Radius() == 1.:
+                        break
+                else:
+                    self.fail("Missing cylindrical wall in the drilled solid")
+                edges = [edge for edge in explore_edges(wall) if not BRep_Tool.IsClosed(edge, wall)]
+                wires = create_wire_from_unordered_edges(edges, .002)
+                diagnostics = {}
+                face = create_trimmed_face_from_wire(BRep_Tool.Surface(wall), edges, wires, .002,
+                                                     split_face=False, require_all_wires=True, diagnostics=diagnostics)
+                self.assertIsNotNone(face, diagnostics)
+                self.assertEqual(diagnostics["final_wire_count"], final_wires)
+                self.assertEqual(diagnostics["closed_boundaries_without_seams"], 2 + len(angles))
+                for a in angles:
+                    center = gp_Pnt(np.cos(a), np.sin(a), .5)
+                    self.assertEqual(BRepClass_FaceClassifier(face, center, 1e-6).State(), TopAbs_OUT)
+                self.assertEqual(BRepClass_FaceClassifier(face, gp_Pnt(0, -1, .5), 1e-6).State(), TopAbs_IN)
+
+    def test_added_seam_does_not_excuse_a_missing_boundary(self):
+        surface = Geom_CylindricalSurface(gp_Ax3(), 1.)
+        edges = [BRepBuilderAPI_MakeEdge(gp_Circ(gp_Ax2(gp_Pnt(0, 0, z), gp_Dir(0, 0, 1)), 1.)).Edge()
+                 for z in (0., 1.)]
+        # The extra loop lies above both rims. ShapeFix returns only the
+        # little patch inside that loop; this passes face validity by itself.
+        loop = Geom2d_Circle(gp_Ax2d(gp_Pnt2d(1., 1.5), gp_Dir2d(1, 0)), .15)
+        hole = BRepBuilderAPI_MakeEdge(loop, surface).Edge()
+        self.assertTrue(breplib.BuildCurves3d(hole))
+        edges.append(hole)
+        wires = [BRepBuilderAPI_MakeWire(edge).Wire() for edge in edges]
+        diagnostics = {}
+        face = create_trimmed_face_from_wire(surface, edges, wires, .002, split_face=False,
+                                             require_all_wires=True, diagnostics=diagnostics)
+        self.assertIsNone(face)
+        self.assertTrue(diagnostics["seam_added"])
+        self.assertEqual(diagnostics["final_wire_count"], 1)
+        self.assertLess(diagnostics["closed_boundaries_without_seams"], 3)
+        self.assertEqual(diagnostics["rejection"], "wire_count_decreased_during_face_fix")
+        patch_face = create_trimmed_face_from_wire(surface, edges, wires, .002, split_face=False,
+                                                   require_all_wires=True, verify_seam_merge=False)
+        self.assertIsNotNone(patch_face)
+        self.assertEqual(BRepClass_FaceClassifier(patch_face, gp_Pnt(-1, 0, .5), 1e-6).State(), TopAbs_OUT)
 
     def test_recover_v2_runs_recover_v1_paths_then_seam_paths(self):
         original_construct = post.construct_brep_for_sample

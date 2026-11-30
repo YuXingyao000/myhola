@@ -285,7 +285,7 @@ def _write_compound_fallback(out_sample_dir, folder_name, recon_geom_faces, reco
         print(f"Failed to construct solid in {folder_name}")
 
 
-POST_POLICIES = ("legacy", "roundtrip_retry", "fit_score_v2", "recover_v1", "recover_v2", "recover_v3", "recover_v4")
+POST_POLICIES = ("legacy", "roundtrip_retry", "fit_score_v2", "recover_v1", "recover_v2", "recover_v3", "recover_v4", "recover_v5")
 
 # (label, implementation, optimized, fitting_policy, split_face, endpoint_repair)
 RECOVER_V1_PATHS = (("legacy", "legacy", True, "legacy", True, None),
@@ -318,7 +318,7 @@ RECOVER_V4_PATHS = tuple(path for path in RECOVER_V3_PATHS if path[5] is None) +
     ("repair_loose_roundtrip_fit_only", "complete", False, "legacy", False, ENDPOINT_REPAIR_LOOSE),
     ("repair_loose_roundtrip_optimized", "complete", True, "legacy", False, ENDPOINT_REPAIR_LOOSE))
 RECOVERY_POLICIES = {"recover_v1": RECOVER_V1_PATHS, "recover_v2": RECOVER_V2_PATHS, "recover_v3": RECOVER_V3_PATHS,
-                     "recover_v4": RECOVER_V4_PATHS}
+                     "recover_v4": RECOVER_V4_PATHS, "recover_v5": RECOVER_V4_PATHS}
 
 
 class PostBudgetExceeded(TimeoutError):
@@ -382,7 +382,8 @@ def _save_step_checked(step_path, shape):
     return float(tolerance)
 
 
-def _build_complete_trimmed_faces(faces, curves, connectivity, report, flush, deadline, split_face=True):
+def _build_complete_trimmed_faces(faces, curves, connectivity, report, flush, deadline, split_face=True,
+                                  verify_seam_merge=True):
     """Keep the legacy tolerance order, but isolate every face trial."""
     adjacency = _build_face_edge_adjacency(len(faces), connectivity)
     result = []
@@ -410,7 +411,7 @@ def _build_complete_trimmed_faces(faces, curves, connectivity, report, flush, de
                     len(get_primitives(wire, TopAbs_EDGE)) for wire in wires)
                 accepted = create_trimmed_face_from_wire(
                     surface, edges, wires, tolerance, require_all_wires=True, diagnostics=attempt,
-                    split_face=split_face)
+                    split_face=split_face, verify_seam_merge=verify_seam_merge)
                 if (accepted is not None and not attempt["natural_wire_replacement"] and
                         attempt["assembled_edge_occurrences"] < len(edge_ids)):
                     attempt["rejection"] = "edge_omitted_during_wire_assembly"
@@ -484,7 +485,7 @@ def _try_save_complete_solid(trimmed_faces, output, report, flush, deadline):
 
 def _run_complete_post_path(data_root, output, folder_name, *, optimized, fitting_policy,
                             max_iterations, use_cuda, report, flush, deadline, split_face=True,
-                            endpoint_repair=None):
+                            endpoint_repair=None, verify_seam_merge=True):
     _check_post_deadline(deadline)
     output.mkdir(parents=True, exist_ok=True)
     shape = decoded_prediction.load_prediction_shape(Path(data_root) / folder_name / "data.npz")
@@ -510,7 +511,8 @@ def _run_complete_post_path(data_root, output, folder_name, *, optimized, fittin
     report["stage"] = "trimming"
     flush()
     trimmed = _build_complete_trimmed_faces(
-        faces, curves, shape.edge_face_connectivity, report, flush, deadline, split_face=split_face)
+        faces, curves, shape.edge_face_connectivity, report, flush, deadline, split_face=split_face,
+        verify_seam_merge=verify_seam_merge)
     if not report["complete_faces"]:
         report["status"] = "incomplete_faces"
         return False
@@ -619,7 +621,8 @@ def _construct_with_policy(data_root, out_root, folder_name, *, v_drop_num, is_r
                         data_root, attempt_output, folder_name, optimized=optimized,
                         fitting_policy=fitting_policy, max_iterations=v_max_optimize_iter,
                         use_cuda=use_cuda, report=report, flush=flush, deadline=deadline_monotonic,
-                        split_face=split_face, endpoint_repair=endpoint_repair)
+                        split_face=split_face, endpoint_repair=endpoint_repair,
+                        verify_seam_merge=post_policy == "recover_v5" and not split_face)
                 if accepted:
                     _promote_post_output(attempt_output, output)
                     diagnostics.update(status="accepted", chosen_path=label, native_valid_solid=True,

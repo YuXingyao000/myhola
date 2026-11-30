@@ -202,15 +202,36 @@ def copy_occ_shapes(shapes):
     return copied
 
 
+def _closed_boundaries_without_seams(face):
+    """Count physical loops on a trimmed periodic face using shared OCC vertices."""
+    boundary_edges = TopTools_HSequenceOfShape()
+    has_seam = False
+    for edge in explore_edges(face):
+        if BRep_Tool.IsClosed(edge, face):
+            has_seam = True
+        elif not BRep_Tool.Degenerated(edge):
+            boundary_edges.Append(edge)
+
+    if not has_seam or boundary_edges.IsEmpty():
+        return 0
+    # Shared=True connects only topologically identical vertices. A distance
+    # tolerance could close an actual gap in the recovered hole boundary.
+    wires = ShapeAnalysis_FreeBounds.ConnectEdgesToWires(boundary_edges, 0.0, True)
+    if any(not wires.Value(i).Closed() for i in range(1, wires.Length() + 1)):
+        return 0
+    return wires.Length()
+
+
 def create_trimmed_face_from_wire(geom_face, face_edges, wire_list, connected_tolerance,
-                                  *, require_all_wires=False, diagnostics=None, split_face=True):
+                                  *, require_all_wires=False, diagnostics=None, split_face=True,
+                                  verify_seam_merge=True):
     """Trim `geom_face` with the assembled wires.
 
     `split_face=True` keeps the historical ShapeFix_Face behaviour, whose default
     FixSplitFace splits a periodic surface bounded by two loops that each wrap the
     periodic direction before the explicit FixMissingSeam() can join them with a
-    seam. `split_face=False` lets FixMissingSeam add that seam; the resulting
-    single wire is then the complete boundary, not a lost loop.
+    seam. With `split_face=False`, FixMissingSeam can join the rims and any
+    holes crossing that seam into one wire in the surface parameterization.
     """
     if diagnostics is not None:
         diagnostics.update(input_wire_count=len(wire_list), natural_wire_replacement=False,
@@ -267,7 +288,6 @@ def create_trimmed_face_from_wire(geom_face, face_edges, wire_list, connected_to
     if len(fixed_wire_list) == 0:
         return None
 
-    seam_added = False
     try:
         face_fixer.FixWireTool().SetModifyGeometryMode(True)
         face_fixer.FixWireTool().SetMaxTolerance(connected_tolerance)
@@ -307,15 +327,20 @@ def create_trimmed_face_from_wire(geom_face, face_edges, wire_list, connected_to
         final_wire_count = len(get_primitives(face_occ, TopAbs_WIRE))
         if diagnostics is not None:
             diagnostics["final_wire_count"] = final_wire_count
-        # A known full natural loop replaces the original input loops before
-        # this comparison; it is not mistaken for an unexplained lost hole.
-        # A seam joining two wrapping loops of a periodic face into one wire
-        # is likewise a complete boundary, not a lost loop.
-        seam_joined = seam_added and periodic and final_wire_count == 1
-        if require_all_wires and final_wire_count < len(fixed_wire_list) and not seam_joined:
-            if diagnostics is not None:
-                diagnostics["rejection"] = "wire_count_decreased_during_face_fix"
-            return (None)
+        if require_all_wires and final_wire_count < len(fixed_wire_list):
+            seam_joined = False
+            if seam_added and periodic:
+                if verify_seam_merge:
+                    boundary_count = _closed_boundaries_without_seams(face_occ)
+                    if diagnostics is not None:
+                        diagnostics["closed_boundaries_without_seams"] = boundary_count
+                    seam_joined = boundary_count == len(fixed_wire_list)
+                else:
+                    seam_joined = final_wire_count == 1  # Frozen recover_v1-v4 rule.
+            if not seam_joined:
+                if diagnostics is not None:
+                    diagnostics["rejection"] = "wire_count_decreased_during_face_fix"
+                return None
 
     if is_debug:
         viz_shapes([face_occ])

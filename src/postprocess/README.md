@@ -50,7 +50,7 @@ python -m src.postprocess.construct_brep \
   --drop_num 0
 ```
 
-此 CLI 未暴露 `post_policy`。需要明确的 `recover_v1` 恢复策略时，由评估入口或 Python 调用传入：
+需要修复带侧孔的周期筒壁时，在 `tools.vae_compare_post` 评估入口传 `--post-policy recover_v5`，或从 Python 调用：
 
 ```python
 from src.postprocess.construct_brep import construct_brep_for_sample
@@ -58,12 +58,14 @@ from src.postprocess.construct_brep import construct_brep_for_sample
 construct_brep_for_sample(
     prediction_root, output_root, sample_id,
     v_drop_num=0, use_cuda=False, is_optimize_geom=True,
-    v_max_optimize_iter=200, post_policy="recover_v1",
+    v_max_optimize_iter=200, post_policy="recover_v5",
     time_budget_seconds=180,
 )
 ```
 
 该示例说明接口，不替代正式评估的 seed、清单、进程超时和溯源配置。`recover_v1` 从同一原始预测依次尝试 legacy optimized、complete optimized、complete fit-only、fit-score-v2 optimized；`recover_v2` 在其后追加两条关闭 `ShapeFix_Face` 拆面、让 `FixMissingSeam` 为周期面补 seam 的 complete 路径（optimized、fit-only），只对前四条都失败的样本生效；`recover_v3` 去掉零救回的 fit-score-v2 路径，再追加两条定向端点修复路径（`endpoint_repair.py`：无歧义的端点配对并成顶点簇，悬空端点挂到拓扑一致的已成立角点，精确贴合，剔除两头悬空的多余边），只对前五条都失败的样本生效；`recover_v4` 把这两条修复路径换成先紧后松的两档共四条（紧档：两个悬空端点配对的距离上限取 0.05，挂到已成立角点不设距离上限；松档：都不设上限），其余路径与 `recover_v3` 相同；首个满足该路径验收条件的结果即停止，共用预算。都须通过原生 solid 检查，complete 路径还检查 roundtrip 后面数相同、wire 数不减少。各路径不会在前一路结果上接着优化。输出使用新目录。
+
+`recover_v5` 沿用 v4 的九条路径和共享预算，在其中六条关闭拆面的路径中核对接缝合并。周期面补上接缝后，两端圆环可以进入同一个 OCC wire；侧孔跨过接缝时，孔边也可以进入这个 wire。当 wire 数减少时，从最终裁剪面的边中排除接缝和退化边，按共享顶点重新组环。所得边界必须全部闭合，且个数等于送入修面的闭合环数。逐面诊断的 `closed_boundaries_without_seams` 记录检查结果。通过后继续做面有效性检查、缝合和原生 STEP 往返检查。历史评估可显式选择 `recover_v4`。
 
 ## 输出与判定
 
