@@ -135,6 +135,28 @@ class PreferenceLossTests(unittest.TestCase):
             torch.testing.assert_close(value, frozen[key], rtol=0, atol=0)
         self.assertEqual(set(model(batch, v_test=True)), {"ddpm_loss", "total_loss"})
 
+    def test_ddpm_control_trains_on_gt_without_a_pair_manifest(self):
+        from src.train import UnifiedTrainer
+
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        with tempfile.TemporaryDirectory() as directory:
+            with initialize_config_dir(config_dir=str(configs), version_base="1.3"):
+                cfg = compose("train_diffusion_ddpm_svr", overrides=[f"trainer.run_dir={directory}"])
+            self.assertNotIn("pairs_manifest", cfg.dataset)
+            with (
+                patch.object(SVRGroundTruthDataset, "data_provenance", return_value={"source_checkpoint_sha256": "fixed"}),
+                patch("src.common.io.sha256_file", return_value="fixed"),
+                patch("src.models.diffusion.legacy.load_legacy_svr", return_value=tiny_legacy()),
+            ):
+                trainer = UnifiedTrainer(cfg)
+            self.assertIs(trainer.dataset_cls, SVRGroundTruthDataset)
+            batch = {"gt_image": torch.randn(2, 3, 8, 8), "gt_latent": torch.randn(2, 30, 32)}
+            with patch.object(trainer.model.reference, "forward", side_effect=AssertionError):
+                losses = trainer.model.train()(batch)
+            self.assertEqual(set(losses), {"ddpm_loss", "total_loss"})
+            losses["total_loss"].backward()
+            self.assertTrue(all(p.grad is not None for p in trainer.model.policy.parameters()))
+
     def test_second_stage_requires_first_policy(self):
         from src.train import UnifiedTrainer
 
@@ -142,7 +164,7 @@ class PreferenceLossTests(unittest.TestCase):
             configs = Path(__file__).resolve().parents[1] / "configs"
             with initialize_config_dir(config_dir=str(configs), version_base="1.3"):
                 cfg = compose("train_diffusion_preference_continue", overrides=[f"trainer.run_dir={directory}"])
-            with patch("src.datasets.preference.preference_data_provenance", return_value={}):
+            with patch.object(PreferenceDataset, "data_provenance", return_value={}):
                 with self.assertRaisesRegex(ValueError, "requires model.init_preference_checkpoint"):
                     UnifiedTrainer(cfg)
 
@@ -159,7 +181,7 @@ class PreferenceLossTests(unittest.TestCase):
                 ])
             with (
                 patch("src.models.diffusion.legacy.load_legacy_svr", side_effect=lambda *a, **kw: tiny_legacy()),
-                patch("src.datasets.preference.preference_data_provenance", return_value={"source_checkpoint_sha256": "fixed"}),
+                patch.object(PreferenceDataset, "data_provenance", return_value={"source_checkpoint_sha256": "fixed"}),
                 patch("src.common.io.sha256_file", return_value="fixed") as source_hash,
             ):
                 original = UnifiedTrainer(cfg)
@@ -174,7 +196,7 @@ class PreferenceLossTests(unittest.TestCase):
             with (
                 patch("src.models.diffusion.legacy.build_legacy_svr", side_effect=lambda *a, **kw: tiny_legacy()) as build,
                 patch("src.models.diffusion.legacy.load_legacy_svr") as forbidden_load,
-                patch("src.datasets.preference.preference_data_provenance", return_value={"source_checkpoint_sha256": "fixed"}),
+                patch.object(PreferenceDataset, "data_provenance", return_value={"source_checkpoint_sha256": "fixed"}),
                 patch("src.common.io.sha256_file") as forbidden_hash,
             ):
                 resumed = UnifiedTrainer(cfg)
@@ -202,7 +224,7 @@ class PreferenceLossTests(unittest.TestCase):
             checkpoint.write_bytes(b"different weights")
             cfg.model.legacy_checkpoint = str(checkpoint)
             with (
-                patch("src.datasets.preference.preference_data_provenance", return_value={"source_checkpoint_sha256": "original-digest"}),
+                patch.object(PreferenceDataset, "data_provenance", return_value={"source_checkpoint_sha256": "original-digest"}),
                 patch("src.models.diffusion.legacy.load_legacy_svr") as forbidden_load,
             ):
                 with self.assertRaisesRegex(ValueError, "differs from the preference generation checkpoint"):

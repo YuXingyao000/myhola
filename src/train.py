@@ -156,10 +156,7 @@ def _validate_evaluation_devices(cfg: DictConfig) -> None:
 
 
 def _svr_data_provenance(cfg: DictConfig) -> dict:
-    from src.datasets.preference import gt_data_provenance, preference_data_provenance
-    if cfg.model.name == "FlowMatchingSVR":
-        return gt_data_provenance(cfg.dataset)
-    return preference_data_provenance(cfg.dataset)
+    return _load_dataset_class(cfg).data_provenance(cfg.dataset)
 
 
 def _load_dataset_class(cfg: DictConfig):

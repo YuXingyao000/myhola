@@ -1,0 +1,25 @@
+# Same view-0 GT and optimizer budget as the 10k Flow run, with published epsilon-MSE.
+defaults:
+  - train_diffusion_flow_svr
+  - _self_
+
+model:
+  name: PreferenceDiffusion
+  # The GT dataset supplies no winner/loser tensors. Only the DDPM branch runs.
+  beta_dpo: 20.0
+  preference_weight: 0.0
+
+trainer:
+  exp_name: diffusion_ddpm_svr
+  batch_size: 128
+  accumulate_grad_batches: 1
+  max_steps: 10000
+  precision: bf16-mixed
+  learning_rate: 1.0e-4
+  gradient_clip_val: 0.5
+  float32_matmul_precision: medium
+  cudnn_allow_tf32: true
+  cudnn_benchmark: false
+  prefetch_factor: 2
+  ddp_find_unused_parameters: true
+  ddp_gradient_as_bucket_view: false
