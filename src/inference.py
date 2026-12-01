@@ -1,4 +1,4 @@
-"""Reconstruct a B-Rep from one image using a grey SVR DPO or flow checkpoint."""
+"""Reconstruct a B-Rep from one image using a full SVR, DPO, or flow checkpoint."""
 
 import argparse
 import random
@@ -11,15 +11,15 @@ import torch
 from src.eval.preference import metric_seed
 from src.models.diffusion.flow import load_flow_svr, sample_flow_candidate
 from src.models.diffusion.image_loading import svr_image_transform
-from src.models.diffusion.legacy import load_preference_svr, sample_candidates
+from src.models.diffusion.legacy import load_legacy_svr, load_preference_svr, sample_candidates
 from src.postprocess.construct_brep import construct_brep_from_datanpz
 from src.preference.generate import candidate_seed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--original-checkpoint", type=Path, required=True, help="Full published HoLa SVR with DINO and VAE")
-    weights = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--original-checkpoint", type=Path, required=True, help="Full SVR checkpoint with DINO and VAE")
+    weights = parser.add_mutually_exclusive_group()
     weights.add_argument("--diffusion-weights", type=Path, help="Trained grey-render DPO checkpoint")
     weights.add_argument("--flow-weights", type=Path, help="GT-only velocity checkpoint, 32 Euler evaluations")
     parser.add_argument("--input", type=Path, nargs="+", required=True)
@@ -35,8 +35,10 @@ def main():
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     if args.flow_weights:
         model, _ = load_flow_svr(args.original_checkpoint, args.flow_weights, device)
-    else:
+    elif args.diffusion_weights:
         model, _ = load_preference_svr(args.original_checkpoint, args.diffusion_weights, device)
+    else:
+        model, _ = load_legacy_svr(args.original_checkpoint, device)
     transform = svr_image_transform()
     raw_root = args.output_dir / "network_pred"
     for path in args.input:

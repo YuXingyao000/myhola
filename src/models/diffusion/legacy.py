@@ -86,6 +86,7 @@ def load_legacy_svr(
     if added_is_aug:
         config["is_aug"] = hparams["dataset"]["is_aug"]
     model, source_provenance = _construct_svr(config, dino_repo, with_autoencoder=True)
+    model.policy.middle_block_passes = config.get("middle_block_passes", 1)
     policy_keys = model.policy.state_dict().keys()
     weights = {(f"policy.{key}" if key in policy_keys else key): value for key, value in weights.items()}
     result = model.load_state_dict(weights, strict=True, assign=True)

@@ -13,6 +13,20 @@ def projection(input_dim: int, hidden_dim: int, output_dim: int) -> nn.Sequentia
     )
 
 
+def encode_face_tokens(encoder: nn.TransformerEncoder, tokens: Tensor, middle_passes: int) -> Tensor:
+    if middle_passes == 1:
+        return encoder(tokens)
+    layers = encoder.layers
+    for i in range(6):
+        tokens = layers[i](tokens)
+    for _ in range(middle_passes):
+        for i in range(6, 18):
+            tokens = layers[i](tokens)
+    for i in range(18, 24):
+        tokens = layers[i](tokens)
+    return encoder.norm(tokens)
+
+
 class SVRDenoiser(nn.Module):
     """Predict epsilon for 30 face slots using one shared DINOv2 CLS vector."""
 
@@ -39,14 +53,4 @@ class SVRDenoiser(nn.Module):
         face = self.p_embed(noisy_latent)  # [B,30,768]
         tokens = torch.cat((face, condition.expand(-1, face.shape[1], -1)), dim=-1)
         tokens = tokens + time
-        if self.middle_block_passes == 1:
-            return self.fc_out(self.net1(tokens))
-        layers = self.net1.layers
-        for i in range(6):
-            tokens = layers[i](tokens)
-        for _ in range(self.middle_block_passes):
-            for i in range(6, 18):
-                tokens = layers[i](tokens)
-        for i in range(18, 24):
-            tokens = layers[i](tokens)
-        return self.fc_out(self.net1.norm(tokens))
+        return self.fc_out(encode_face_tokens(self.net1, tokens, self.middle_block_passes))
